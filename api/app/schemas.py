@@ -16,10 +16,39 @@ class LeadPayload(BaseModel):
     country: str | None = Field(default=None, max_length=8)
     programme: str | None = Field(default=None, max_length=160)
     source: str | None = Field(default=None, max_length=160)
+    created_at: datetime | None = None
     consent: bool = False
     consent_wording: str | None = None
     consent_at: datetime | None = None
     consent_source: str | None = None
+
+
+class CrmLeadPayload(LeadPayload):
+    country: str = Field(min_length=2, max_length=8)
+    programme: str = Field(min_length=1, max_length=160)
+    created_at: datetime
+
+
+class CrmLeadCreatedEvent(BaseModel):
+    event: Literal["lead.created"]
+    event_id: str = Field(min_length=1, max_length=256)
+    occurred_at: datetime | None = None
+    lead: CrmLeadPayload
+
+
+class CrmFollowupDoneEvent(BaseModel):
+    event: Literal["followup.done"]
+    event_id: str = Field(min_length=1, max_length=256)
+    occurred_at: datetime | None = None
+    external_id: str = Field(min_length=1, max_length=128)
+    advisor: str | None = Field(default=None, max_length=320)
+
+
+class CrmLeadDncEvent(BaseModel):
+    event: Literal["lead.do_not_call"]
+    event_id: str = Field(min_length=1, max_length=256)
+    occurred_at: datetime | None = None
+    external_id: str = Field(min_length=1, max_length=128)
 
 
 class LeadCreatedEvent(BaseModel):
@@ -48,25 +77,6 @@ class IntakeResponse(BaseModel):
     status: str
     deduplicated: bool = False
     reason: str | None = None
-
-
-class OutboxItem(BaseModel):
-    call_id: uuid.UUID
-    external_id: str
-    status: str
-    outcome: str | None
-    summary: str | None
-    next_step: str
-    call_time: datetime | None
-    block_reason: str | None
-
-
-class OutboxAckRequest(BaseModel):
-    call_ids: list[uuid.UUID] = Field(default_factory=list)
-
-
-class FollowupsSyncRequest(BaseModel):
-    external_ids: list[str] = Field(default_factory=list)
 
 
 class SettingsUpdate(BaseModel):
@@ -163,6 +173,9 @@ class CallSummaryOut(BaseModel):
     cost_usd: float | None
     followed_up_at: datetime | None
     followed_up_by: str | None
+    crm_synced_at: datetime | None
+    crm_attempts: int
+    crm_last_error: str | None
 
 
 class CallDetailOut(CallSummaryOut):
@@ -170,3 +183,6 @@ class CallDetailOut(CallSummaryOut):
     recording_url: str | None
     disconnection_reason: str | None
     provider_call_id: str | None
+    wants_booking_link: bool | None
+    callback_at: str | None
+    do_not_call: bool

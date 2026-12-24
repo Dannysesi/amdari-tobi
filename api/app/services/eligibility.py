@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from sqlalchemy.orm import Session
@@ -68,6 +68,7 @@ def can_call(
     *,
     mode: CallMode | None = None,
     test_numbers: set[str] | None = None,
+    lead_max_age_hours: int | None = None,
 ) -> EligibilityResult:
     """Single source of truth for whether a call may proceed.
 
@@ -77,10 +78,11 @@ def can_call(
       3. On suppression list -> blocked ("On the do not call list")
       4. Missing consent (or metadata in live mode) -> blocked ("Did not agree to be called")
       5. In live mode, country not in enabled_countries -> blocked ("Country not switched on")
-      6. System paused -> wait
-      7. Outside calling hours -> wait until next opening (or blocked if timezone unknown)
+      6. First call only, in test and live modes: crm_created_at > LEAD_MAX_AGE_HOURS before
+         the event was received -> blocked ("Old lead")
+      7. System paused -> wait
+      8. Outside calling hours -> wait until next opening (or blocked if timezone unknown)
     """
-    _ = call  # Reserved so call-specific rules stay centralized here if ever added.
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
     else:
@@ -90,6 +92,11 @@ def can_call(
     active_mode = mode if mode is not None else app_settings.call_mode
     allowed_test_numbers = (
         test_numbers if test_numbers is not None else app_settings.test_number_set
+    )
+    max_age_hours = (
+        lead_max_age_hours
+        if lead_max_age_hours is not None
+        else app_settings.lead_max_age_hours
     )
 
     # 1. Test mode allowlist
@@ -122,12 +129,33 @@ def can_call(
     if active_mode == "live" and country_code not in enabled:
         return EligibilityResult.blocked("Country not switched on")
 
-    # 6. System paused
+    # 6. Old lead guard (first call only, test & live modes).
+    # Compare crm_created_at against when the event was received (call.created_at),
+    # so time spent waiting in our own queue does not age the lead out.
+    if (
+        call.type == "first_call"
+        and active_mode in {"test", "live"}
+        and lead.crm_created_at is not None
+    ):
+        crm_created = (
+            lead.crm_created_at.astimezone(UTC)
+            if lead.crm_created_at.tzinfo
+            else lead.crm_created_at.replace(tzinfo=UTC)
+        )
+        received_at = call.created_at or now
+        if received_at.tzinfo is None:
+            received_at = received_at.replace(tzinfo=UTC)
+        else:
+            received_at = received_at.astimezone(UTC)
+        if (received_at - crm_created) > timedelta(hours=max_age_hours):
+            return EligibilityResult.blocked("Old lead")
+
+    # 7. System paused
     if settings_row.paused:
         reason = settings_row.pause_reason or "System paused"
         return EligibilityResult.wait(None, reason)
 
-    # 7. Calling hours (timezone unknown -> blocked)
+    # 8. Calling hours (timezone unknown -> blocked)
     tz_names = list(lead.timezones or [])
     if not tz_names:
         return EligibilityResult.blocked("Timezone unknown")

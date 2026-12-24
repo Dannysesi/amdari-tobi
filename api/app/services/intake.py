@@ -7,12 +7,26 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Call, Event, Lead, Payment
-from app.schemas import IntakeResponse, LeadCreatedEvent, LeadPayload, PaymentConfirmedEvent
+from app.schemas import (
+    CrmFollowupDoneEvent,
+    CrmLeadDncEvent,
+    IntakeResponse,
+    LeadCreatedEvent,
+    LeadPayload,
+    PaymentConfirmedEvent,
+)
 from app.security import mask_phone
 from app.services.eligibility import can_call, get_or_create_settings
+from app.services.outcomes import cancel_queued_for_lead, suppress_and_cancel_queued
 from app.services.scheduling import parse_phone
 
 DUPLICATE_RESULT = "Received again. Ignored, already handled"
+
+
+def _to_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
 def _upsert_lead(db: Session, payload: LeadPayload) -> Lead:
@@ -31,9 +45,11 @@ def _upsert_lead(db: Session, payload: LeadPayload) -> Lead:
     lead.timezones = parsed.timezones
     lead.programme = payload.programme.strip() if payload.programme else None
     lead.source = payload.source.strip() if payload.source else None
+    if payload.created_at is not None:
+        lead.crm_created_at = _to_utc(payload.created_at)
     lead.consent = bool(payload.consent)
     lead.consent_wording = payload.consent_wording
-    lead.consent_at = payload.consent_at
+    lead.consent_at = _to_utc(payload.consent_at)
     lead.consent_source = payload.consent_source
     db.flush()
     return lead
@@ -58,7 +74,7 @@ def _log_duplicate_event(
     *,
     direction: str,
     name: str,
-    person: str,
+    person: str | None,
 ) -> None:
     db.add(
         Event(
@@ -97,6 +113,7 @@ def _create_call_with_dedupe(
         dedupe_key=dedupe_key,
         status="queued",
         scheduled_at=now,
+        created_at=now,
     )
     eligibility = can_call(db, candidate, lead, settings_row, now)
     if eligibility.decision == "blocked":
@@ -159,9 +176,7 @@ def ingest_lead_created(
     *,
     now: datetime | None = None,
 ) -> IntakeResponse:
-    current = now.astimezone(UTC) if now and now.tzinfo else (now or datetime.now(UTC))
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=UTC)
+    current = _to_utc(now) or datetime.now(UTC)
 
     person = f"{event.lead.first_name} {event.lead.last_name or ''}".strip()
     if (
@@ -193,15 +208,107 @@ def ingest_lead_created(
     )
 
 
+def ingest_crm_followup_done(
+    db: Session,
+    event: CrmFollowupDoneEvent,
+    *,
+    now: datetime | None = None,
+) -> tuple[int, dict[str, object]]:
+    current = _to_utc(now) or datetime.now(UTC)
+    if (
+        db.query(Event.id)
+        .filter(Event.external_event_id == event.event_id)
+        .first()
+        is not None
+    ):
+        _log_duplicate_event(db, direction="CRM → Calls", name="followup.done", person=None)
+        return 200, {"status": "ignored", "deduplicated": True, "reason": DUPLICATE_RESULT}
+
+    lead = db.query(Lead).filter(Lead.external_id == event.external_id).first()
+    if lead is None:
+        return 404, {"detail": f"Unknown lead external_id: {event.external_id}"}
+
+    person = f"{lead.first_name} {lead.last_name or ''}".strip()
+    advisor = (event.advisor or "crm").strip()
+    updated = (
+        db.query(Call)
+        .filter(
+            Call.lead_id == lead.id,
+            Call.status == "done",
+            Call.followed_up_at.is_(None),
+        )
+        .update(
+            {"followed_up_at": current, "followed_up_by": advisor},
+            synchronize_session=False,
+        )
+    )
+    cancelled = cancel_queued_for_lead(db, lead.id, "Advisor followed up")
+    db.add(
+        Event(
+            direction="CRM → Calls",
+            name="followup.done",
+            external_event_id=event.event_id,
+            person=person,
+            payload={"external_id": event.external_id, "advisor": advisor},
+            result="Advisor followed up",
+            is_problem=False,
+        )
+    )
+    db.commit()
+    return 202, {"status": "accepted", "updated": updated, "cancelled_calls": cancelled}
+
+
+def ingest_crm_do_not_call(
+    db: Session,
+    event: CrmLeadDncEvent,
+    *,
+    now: datetime | None = None,
+) -> tuple[int, dict[str, object]]:
+    _ = _to_utc(now) or datetime.now(UTC)
+    if (
+        db.query(Event.id)
+        .filter(Event.external_event_id == event.event_id)
+        .first()
+        is not None
+    ):
+        _log_duplicate_event(db, direction="CRM → Calls", name="lead.do_not_call", person=None)
+        return 200, {"status": "ignored", "deduplicated": True, "reason": DUPLICATE_RESULT}
+
+    lead = db.query(Lead).filter(Lead.external_id == event.external_id).first()
+    if lead is None:
+        return 404, {"detail": f"Unknown lead external_id: {event.external_id}"}
+
+    person = f"{lead.first_name} {lead.last_name or ''}".strip()
+    if lead.phone_e164:
+        suppress_and_cancel_queued(db, lead.phone_e164, "Opted out in CRM")
+    else:
+        db.query(Call).filter(Call.lead_id == lead.id, Call.status == "queued").update(
+            {"status": "cancelled", "summary": "Cancelled: Opted out in CRM"},
+            synchronize_session=False,
+        )
+
+    db.add(
+        Event(
+            direction="CRM → Calls",
+            name="lead.do_not_call",
+            external_event_id=event.event_id,
+            person=person,
+            payload={"external_id": event.external_id},
+            result="Added to do not call list",
+            is_problem=False,
+        )
+    )
+    db.commit()
+    return 202, {"status": "accepted"}
+
+
 def ingest_payment_confirmed(
     db: Session,
     event: PaymentConfirmedEvent,
     *,
     now: datetime | None = None,
 ) -> IntakeResponse:
-    current = now.astimezone(UTC) if now and now.tzinfo else (now or datetime.now(UTC))
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=UTC)
+    current = _to_utc(now) or datetime.now(UTC)
 
     person = f"{event.lead.first_name} {event.lead.last_name or ''}".strip()
     if (
@@ -248,7 +355,7 @@ def ingest_payment_confirmed(
             amount_minor=event.payment.amount_minor,
             currency=event.payment.currency.upper(),
             status=payment_status,
-            paid_at=event.payment.paid_at,
+            paid_at=_to_utc(event.payment.paid_at),
         )
         db.add(payment)
         db.flush()

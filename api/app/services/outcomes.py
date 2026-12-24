@@ -108,7 +108,7 @@ def _send_alert_webhook(*, first_name: str, outcome: str, call_id: str) -> None:
         logger.warning("Failed to deliver alert webhook for call %s", call_id)
 
 
-def _suppress_and_cancel_queued(db: Session, phone_e164: str | None, reason: str) -> None:
+def suppress_and_cancel_queued(db: Session, phone_e164: str | None, reason: str) -> None:
     if not phone_e164:
         return
     stmt = (
@@ -309,6 +309,14 @@ def apply_call_result(
         call.main_concern = str(analysis["main_concern"]).strip()
     if analysis.get("start_timeline"):
         call.start_timeline = str(analysis["start_timeline"]).strip()
+    if "wants_booking_link" in analysis and analysis["wants_booking_link"] is not None:
+        call.wants_booking_link = bool(analysis["wants_booking_link"])
+    if analysis.get("callback_at"):
+        call.callback_at = str(analysis["callback_at"]).strip()
+    if analysis.get("do_not_call") or analysis.get("user_requested_dnc"):
+        call.do_not_call = True
+    if event_name == "call_analyzed" or bool(analysis):
+        call.analysis_received_at = current_time
 
     was_terminal = call.status in TERMINAL_CALL_STATUSES
     already_had_outcome = bool(call.outcome)
@@ -419,8 +427,12 @@ def apply_call_result(
     is_problem = False
     if reason in NO_ANSWER_REASONS:
         outcome = "No answer"
+        if call.analysis_received_at is None:
+            call.analysis_received_at = current_time
     elif reason in WRONG_NUMBER_REASONS:
         outcome = "Wrong number"
+        if call.analysis_received_at is None:
+            call.analysis_received_at = current_time
     else:
         # Use call analysis outcome
         allowed = ONBOARDING_OUTCOMES if call.type == "onboarding" else FIRST_CALL_OUTCOMES
@@ -463,7 +475,8 @@ def apply_call_result(
     # 5. Post-outcome side effects (executed once since we returned early if already terminal)
     do_not_call = bool(analysis.get("do_not_call")) or bool(analysis.get("user_requested_dnc"))
     if outcome == "Not interested" or do_not_call:
-        _suppress_and_cancel_queued(db, lead.phone_e164, "Asked not to be called")
+        call.do_not_call = True
+        suppress_and_cancel_queued(db, lead.phone_e164, "Asked not to be called")
         return True
 
     if outcome == "No answer" and call.attempt < settings_row.max_attempts:

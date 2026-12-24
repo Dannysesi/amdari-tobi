@@ -11,6 +11,7 @@ from app.config import Settings, get_settings
 from app.constants import ACTIVE_CALL_STATUSES
 from app.db import get_session_factory
 from app.models import Call, Event, Lead, SettingsRow
+from app.services.crm_sync import run_crm_sync_tick
 from app.services.eligibility import can_call, get_or_create_settings
 from app.services.outcomes import apply_call_result, build_dynamic_variables
 from app.voice.base import (
@@ -239,6 +240,9 @@ def run_worker_tick(
 
     if run_cleanup:
         run_stuck_call_cleanup(session_factory, provider, settings, now=current)
+
+    # Deliver pending call.completed webhooks without ever blocking calling.
+    run_crm_sync_tick(session_factory, settings, now=current)
 
     return len(claimed_ids)
 
