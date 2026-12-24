@@ -1,27 +1,35 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.constants import OUTBOX_STATUSES
 from app.db import get_db
-from app.models import Call, Event, Lead
-from app.schemas import FollowupsSyncRequest, OutboxAckRequest, OutboxItem
+from app.schemas import (
+    CrmFollowupDoneEvent,
+    CrmLeadCreatedEvent,
+    CrmLeadDncEvent,
+    LeadCreatedEvent,
+)
 from app.security import verify_signed_request
-from app.services.outcomes import cancel_queued_for_lead, next_step_for_call
+from app.services.intake import (
+    ingest_crm_do_not_call,
+    ingest_crm_followup_done,
+    ingest_lead_created,
+)
 
-router = APIRouter(prefix="/v1/crm", tags=["crm"])
+router = APIRouter(prefix="/v1/webhooks", tags=["crm"])
 
 
-async def _verify_apex_signature(request: Request) -> bytes:
+async def _verify_crm_signature(request: Request) -> bytes:
     settings = get_settings()
     raw_body = await request.body()
     ok, reason = verify_signed_request(
-        secret=settings.apex_signing_secret,
+        secret=settings.crm_inbound_secret,
         timestamp_header=request.headers.get("X-Timestamp"),
         signature_header=request.headers.get("X-Signature"),
         raw_body=raw_body,
@@ -31,97 +39,55 @@ async def _verify_apex_signature(request: Request) -> bytes:
     return raw_body
 
 
-@router.get("/outbox", response_model=list[OutboxItem])
-async def get_outbox(request: Request, db: Session = Depends(get_db)) -> list[OutboxItem]:
-    await _verify_apex_signature(request)
-    rows = (
-        db.query(Call, Lead)
-        .join(Lead, Lead.id == Call.lead_id)
-        .filter(Call.status.in_(OUTBOX_STATUSES), Call.crm_synced_at.is_(None))
-        .order_by(Call.updated_at.asc())
-        .limit(50)
-        .all()
-    )
-    return [
-        OutboxItem(
-            call_id=call.id,
-            external_id=lead.external_id,
-            status=call.status,
-            outcome=call.outcome,
-            summary=call.summary,
-            next_step=next_step_for_call(call),
-            call_time=call.ended_at or call.started_at or call.updated_at,
-            block_reason=call.block_reason,
-        )
-        for call, lead in rows
-    ]
-
-
-@router.post("/outbox/ack")
-async def ack_outbox(request: Request, db: Session = Depends(get_db)) -> dict[str, int]:
-    raw_body = await _verify_apex_signature(request)
+@router.post("/crm")
+async def crm_webhook(request: Request, db: Session = Depends(get_db)) -> JSONResponse:
+    raw_body = await _verify_crm_signature(request)
     try:
-        payload = OutboxAckRequest.model_validate_json(raw_body)
+        envelope = json.loads(raw_body.decode("utf-8"))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid JSON body",
+        ) from exc
+
+    if not isinstance(envelope, dict) or not envelope.get("event"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Missing required field: event",
+        )
+
+    event_type = str(envelope["event"]).strip()
+
+    try:
+        if event_type == "lead.created":
+            parsed = CrmLeadCreatedEvent.model_validate(envelope)
+            res = ingest_lead_created(
+                db,
+                LeadCreatedEvent(
+                    event_id=parsed.event_id,
+                    occurred_at=parsed.occurred_at,
+                    lead=parsed.lead,
+                ),
+            )
+            code = status.HTTP_200_OK if res.deduplicated else status.HTTP_202_ACCEPTED
+            return JSONResponse(status_code=code, content=res.model_dump(mode="json"))
+
+        if event_type == "followup.done":
+            parsed_fu = CrmFollowupDoneEvent.model_validate(envelope)
+            code, content = ingest_crm_followup_done(db, parsed_fu)
+            return JSONResponse(status_code=code, content=content)
+
+        if event_type == "lead.do_not_call":
+            parsed_dnc = CrmLeadDncEvent.model_validate(envelope)
+            code, content = ingest_crm_do_not_call(db, parsed_dnc)
+            return JSONResponse(status_code=code, content=content)
     except ValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=exc.errors(),
         ) from exc
 
-    if not payload.call_ids:
-        return {"acknowledged": 0}
-
-    now = datetime.now(UTC)
-    updated = (
-        db.query(Call)
-        .filter(Call.id.in_(payload.call_ids))
-        .update({"crm_synced_at": now}, synchronize_session=False)
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=f"Unsupported event type: {event_type}",
     )
-    db.commit()
-    return {"acknowledged": updated}
-
-
-@router.post("/followups")
-async def sync_followups(request: Request, db: Session = Depends(get_db)) -> dict[str, int]:
-    raw_body = await _verify_apex_signature(request)
-    try:
-        payload = FollowupsSyncRequest.model_validate_json(raw_body)
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=exc.errors(),
-        ) from exc
-
-    if not payload.external_ids:
-        return {"updated": 0}
-
-    now = datetime.now(UTC)
-    leads = db.query(Lead).filter(Lead.external_id.in_(payload.external_ids)).all()
-    total_updated = 0
-    for lead in leads:
-        updated = (
-            db.query(Call)
-            .filter(
-                Call.lead_id == lead.id,
-                Call.status == "done",
-                Call.followed_up_at.is_(None),
-            )
-            .update(
-                {"followed_up_at": now, "followed_up_by": "apex"},
-                synchronize_session=False,
-            )
-        )
-        cancelled = cancel_queued_for_lead(db, lead.id, "Advisor followed up")
-        total_updated += updated
-        if updated or cancelled:
-            db.add(
-                Event(
-                    direction="CRM → Calls",
-                    name="followup.done",
-                    person=f"{lead.first_name} {lead.last_name or ''}".strip(),
-                    result="Advisor followed up",
-                    is_problem=False,
-                )
-            )
-    db.commit()
-    return {"updated": total_updated}

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import threading
 import time
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
@@ -14,7 +16,8 @@ from app.config import Settings, get_settings
 from app.db import get_session_factory
 from app.models import Call, Event, Lead, Suppression
 from app.schemas import LeadCreatedEvent, LeadPayload
-from app.security import mask_phone
+from app.security import compute_signature, mask_phone, verify_signed_request
+from app.services.crm_sync import run_crm_sync_tick
 from app.services.eligibility import get_or_create_settings
 from app.services.intake import ingest_lead_created
 from app.services.outcomes import apply_call_result, build_dynamic_variables
@@ -24,7 +27,7 @@ from app.worker import run_stuck_call_cleanup, run_worker_tick
 from tests.conftest import json_bytes, signed_headers
 
 
-def _lead_payload(
+def _crm_lead_payload(
     event_id: str, external_id: str, phone: str = "+442079460123", **extra: object
 ) -> dict:
     lead = {
@@ -36,43 +39,48 @@ def _lead_payload(
         "country": "GB",
         "programme": "Data Analytics",
         "source": "Organic",
+        "created_at": "2026-12-24T12:00:00Z",
         "consent": True,
         "consent_wording": "I agree to AI calls.",
         "consent_at": "2026-12-24T11:59:00Z",
         "consent_source": "https://example.com/form",
     }
     lead.update(extra)
-    return {"event_id": event_id, "occurred_at": "2026-12-24T12:00:00Z", "lead": lead}
+    return {
+        "event": "lead.created",
+        "event_id": event_id,
+        "occurred_at": "2026-12-24T12:00:00Z",
+        "lead": lead,
+    }
 
 
 def _retell_sign(raw: bytes, secret: str) -> str:
     return hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
 
 
+def test_crm_signature_matches_contract_test_vector() -> None:
+    sig = compute_signature("test-secret", "1700000000", b'{"event":"ping"}')
+    assert sig == "cd7e71ba36756efbc3413b1b978c6d70974f1afd9b6de4693a6d0fc5937eb6f9"
+
+
 def test_duplicate_event_and_same_phone_create_one_call(
     client: TestClient, db_session: Session
 ) -> None:
-    secret = get_settings().apex_signing_secret
+    secret = get_settings().crm_inbound_secret
 
-    body1 = json_bytes(_lead_payload("evt-1", "row-1", "+442079460123"))
-    r1 = client.post(
-        "/v1/events/lead-created", content=body1, headers=signed_headers(secret, body1)
-    )
+    body1 = json_bytes(_crm_lead_payload("evt-1", "row-1", "+442079460123"))
+    r1 = client.post("/v1/webhooks/crm", content=body1, headers=signed_headers(secret, body1))
     assert r1.status_code == 202
     first_call_id = r1.json()["call_id"]
 
     # Same event twice -> 200 ignored
-    r2 = client.post(
-        "/v1/events/lead-created", content=body1, headers=signed_headers(secret, body1)
-    )
+    r2 = client.post("/v1/webhooks/crm", content=body1, headers=signed_headers(secret, body1))
     assert r2.status_code == 200
     assert r2.json()["deduplicated"] is True
 
     # Different event_id and different external_id, SAME phone -> 200 ignored, still 1 call
-    body3 = json_bytes(_lead_payload("evt-2", "row-2", "+44 20 7946 0123"))
-    r3 = client.post(
-        "/v1/events/lead-created", content=body3, headers=signed_headers(secret, body3)
-    )
+    body3 = json_bytes(_crm_lead_payload("evt-2", "row-2", "+44 20 7946 0123"))
+    r3 = client.post("/v1/webhooks/crm", content=body3, headers=signed_headers(secret, body3))
     assert r3.status_code == 200
     assert r3.json()["deduplicated"] is True
     assert r3.json()["call_id"] == first_call_id
@@ -84,66 +92,286 @@ def test_duplicate_event_and_same_phone_create_one_call(
     assert ignored == 2
 
 
-def test_bad_signature_and_stale_timestamp_rejected(client: TestClient) -> None:
-    secret = get_settings().apex_signing_secret
-    body = json_bytes(_lead_payload("evt-sig", "row-sig"))
+def test_crm_webhook_validation_and_404_and_dnc(client: TestClient, db_session: Session) -> None:
+    secret = get_settings().crm_inbound_secret
 
+    # Bad signature -> 401
+    body = json_bytes(_crm_lead_payload("evt-sig", "row-sig"))
     r_bad = client.post(
-        "/v1/events/lead-created",
+        "/v1/webhooks/crm",
         content=body,
         headers={"X-Timestamp": str(int(time.time())), "X-Signature": "deadbeef"},
     )
     assert r_bad.status_code == 401
 
-    stale_ts = int(time.time()) - 600
+    # Stale timestamp -> 401
     r_old = client.post(
-        "/v1/events/lead-created",
+        "/v1/webhooks/crm",
         content=body,
-        headers=signed_headers(secret, body, ts=stale_ts),
+        headers=signed_headers(secret, body, ts=int(time.time()) - 600),
     )
     assert r_old.status_code == 401
 
+    # Missing required field -> 422
+    bad_payload = json_bytes({"event": "lead.created", "event_id": "bad-1", "lead": {}})
+    r_422 = client.post(
+        "/v1/webhooks/crm", content=bad_payload, headers=signed_headers(secret, bad_payload)
+    )
+    assert r_422.status_code == 422
 
-def test_end_to_end_signed_event_to_outbox_ack(client: TestClient, db_session: Session) -> None:
-    secret = get_settings().apex_signing_secret
-    body = json_bytes(_lead_payload("evt-e2e", "row-e2e", "+442079460321"))
-    r = client.post("/v1/events/lead-created", content=body, headers=signed_headers(secret, body))
-    assert r.status_code == 202
+    # Unknown event type -> 422
+    unknown_evt = json_bytes({"event": "lead.updated", "event_id": "u-1"})
+    r_unk = client.post(
+        "/v1/webhooks/crm", content=unknown_evt, headers=signed_headers(secret, unknown_evt)
+    )
+    assert r_unk.status_code == 422
 
-    # Force scheduled_at to an open UK/WAT time (13:00 UTC == 14:00 WAT)
+    # Unknown lead on followup.done / lead.do_not_call -> 404
+    fu_missing = json_bytes(
+        {"event": "followup.done", "event_id": "fu-404", "external_id": "nope"}
+    )
+    assert (
+        client.post(
+            "/v1/webhooks/crm", content=fu_missing, headers=signed_headers(secret, fu_missing)
+        ).status_code
+        == 404
+    )
+
+    dnc_missing = json_bytes(
+        {"event": "lead.do_not_call", "event_id": "dnc-404", "external_id": "nope"}
+    )
+    assert (
+        client.post(
+            "/v1/webhooks/crm", content=dnc_missing, headers=signed_headers(secret, dnc_missing)
+        ).status_code
+        == 404
+    )
+
+    # Create lead then send lead.do_not_call -> suppresses and cancels queued call
+    lead_body = json_bytes(_crm_lead_payload("evt-dnc-src", "dnc-crm-1", "+442079460333"))
+    assert (
+        client.post(
+            "/v1/webhooks/crm", content=lead_body, headers=signed_headers(secret, lead_body)
+        ).status_code
+        == 202
+    )
+    dnc_body = json_bytes(
+        {"event": "lead.do_not_call", "event_id": "dnc-ok", "external_id": "dnc-crm-1"}
+    )
+    r_dnc = client.post(
+        "/v1/webhooks/crm", content=dnc_body, headers=signed_headers(secret, dnc_body)
+    )
+    assert r_dnc.status_code == 202
+    assert db_session.query(Suppression).filter_by(phone_e164="+442079460333").count() == 1
+    assert db_session.query(Call).one().status == "cancelled"
+
+    # Duplicate lead.do_not_call -> 200
+    r_dnc_dup = client.post(
+        "/v1/webhooks/crm", content=dnc_body, headers=signed_headers(secret, dnc_body)
+    )
+    assert r_dnc_dup.status_code == 200
+
+
+def test_crm_down_calls_continue_and_result_delivered_later_once(
+    db_session: Session,
+) -> None:
     open_now = datetime(2026, 12, 24, 13, 0, tzinfo=UTC)
-    call = db_session.query(Call).one()
-    call.scheduled_at = open_now
-    db_session.commit()
+    ingest_lead_created(
+        db_session,
+        LeadCreatedEvent(
+            event_id="evt-crm-retry",
+            lead=LeadPayload(
+                external_id="8841",
+                first_name="Ada",
+                phone="+442079460321",
+                country="GB",
+                programme="Data Analytics",
+                created_at=open_now,
+                consent=True,
+            ),
+        ),
+        now=open_now,
+    )
+    call_id = db_session.query(Call).one().id
 
-    call_id = call.id
+    # Calling succeeds even while CRM webhook endpoint returns 500
     claimed = run_worker_tick(
         get_session_factory(), FakeVoiceProvider(), get_settings(), now=open_now
     )
     assert claimed == 1
-
     db_session.expire_all()
-    call = db_session.get(Call, call_id)  # type: ignore[assignment]
-    assert call.status == "done"
-    assert call.outcome is not None
+    call = db_session.get(Call, call_id)
+    assert call is not None and call.status == "done"
+    # Ensure analysis_received_at is populated so CRM sync runs right away
+    call.analysis_received_at = open_now
+    db_session.commit()
 
-    # Signed GET /v1/crm/outbox with empty body
-    outbox_resp = client.get("/v1/crm/outbox", headers=signed_headers(secret, b""))
-    assert outbox_resp.status_code == 200
-    items = outbox_resp.json()
-    assert len(items) == 1
-    assert items[0]["external_id"] == "row-e2e"
-    assert items[0]["call_id"] == str(call.id)
+    received: list[tuple[str, dict]] = []
+    mode = {"fail": True}
 
-    ack_body = json_bytes({"call_ids": [str(call.id)]})
-    ack_resp = client.post(
-        "/v1/crm/outbox/ack", content=ack_body, headers=signed_headers(secret, ack_body)
+    def handler(request: httpx.Request) -> httpx.Response:
+        ok, reason = verify_signed_request(
+            secret="test-crm-outbound-secret",
+            timestamp_header=request.headers.get("X-Timestamp"),
+            signature_header=request.headers.get("X-Signature"),
+            raw_body=request.content,
+            now_ts=time.time(),
+        )
+        assert ok, reason
+        if mode["fail"]:
+            return httpx.Response(503, text="down")
+        payload = json.loads(request.content.decode("utf-8"))
+        received.append((payload["event_id"], payload))
+        return httpx.Response(200, json={"ok": True})
+
+    sync_settings = Settings(
+        _env_file=None,
+        DATABASE_URL=get_settings().database_url,
+        CRM_INBOUND_SECRET="test-crm-inbound-secret",
+        CRM_OUTBOUND_SECRET="test-crm-outbound-secret",
+        CRM_WEBHOOK_URL="https://crm.example/webhook",
+        PAYMENTS_SIGNING_SECRET="test-payments-secret",
+        INTERNAL_API_KEY="test-internal-key",
+        DASHBOARD_URL="https://dash.example",
     )
-    assert ack_resp.status_code == 200
-    assert ack_resp.json()["acknowledged"] == 1
 
-    outbox_after = client.get("/v1/crm/outbox", headers=signed_headers(secret, b""))
-    assert outbox_after.json() == []
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as http_client:
+        now_ts = datetime.now(UTC)
+        # Attempt 1 fails -> schedules retry +1 min
+        assert (
+            run_crm_sync_tick(
+                get_session_factory(), sync_settings, now=now_ts, http_client=http_client
+            )
+            == 0
+        )
+        db_session.expire_all()
+        call = db_session.get(Call, call_id)
+        assert call is not None
+        assert call.crm_attempts == 1
+        assert call.crm_synced_at is None
+        assert call.crm_next_try_at is not None
+
+        # Before retry time -> skipped
+        assert (
+            run_crm_sync_tick(
+                get_session_factory(),
+                sync_settings,
+                now=now_ts + timedelta(seconds=30),
+                http_client=http_client,
+            )
+            == 0
+        )
+
+        # CRM comes back up at +1 min -> delivers once
+        mode["fail"] = False
+        assert (
+            run_crm_sync_tick(
+                get_session_factory(),
+                sync_settings,
+                now=now_ts + timedelta(minutes=2),
+                http_client=http_client,
+            )
+            == 1
+        )
+        # Running again does NOT resend
+        assert (
+            run_crm_sync_tick(
+                get_session_factory(),
+                sync_settings,
+                now=now_ts + timedelta(minutes=10),
+                http_client=http_client,
+            )
+            == 0
+        )
+
+    assert len(received) == 1
+    event_id, payload = received[0]
+    assert event_id == f"call-completed-{call_id}"
+    assert payload["event"] == "call.completed"
+    assert payload["external_id"] == "8841"
+    assert payload["call"]["dashboard_url"] == f"https://dash.example/calls?id={call_id}"
+    assert payload["call"]["status"] == "done"
+    assert payload["call"]["outcome"] is not None
+
+
+def test_crm_sync_waits_for_analysis_and_skips_browser_test(db_session: Session) -> None:
+    now = datetime.now(UTC)
+    lead = Lead(
+        external_id="wait-1",
+        first_name="Ada",
+        phone_e164="+442079460322",
+        country="GB",
+        region="EU",
+        timezones=["Europe/London"],
+        consent=True,
+    )
+    db_session.add(lead)
+    db_session.flush()
+
+    done_no_analysis = Call(
+        lead_id=lead.id,
+        type="first_call",
+        attempt=1,
+        dedupe_key="first:+442079460322:1",
+        status="done",
+        outcome="Interested",
+        scheduled_at=now,
+        ended_at=now,
+        analysis_received_at=None,
+    )
+    browser_call = Call(
+        lead_id=lead.id,
+        type="browser_test",
+        attempt=1,
+        dedupe_key="browser:test-1",
+        status="done",
+        outcome="Interested",
+        scheduled_at=now,
+        ended_at=now,
+        analysis_received_at=now,
+    )
+    db_session.add_all([done_no_analysis, browser_call])
+    db_session.commit()
+
+    sent_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_ids.append(json.loads(request.content.decode("utf-8"))["call"]["id"])
+        return httpx.Response(200)
+
+    sync_settings = Settings(
+        _env_file=None,
+        DATABASE_URL=get_settings().database_url,
+        CRM_INBOUND_SECRET="test-crm-inbound-secret",
+        CRM_OUTBOUND_SECRET="test-crm-outbound-secret",
+        CRM_WEBHOOK_URL="https://crm.example/webhook",
+        PAYMENTS_SIGNING_SECRET="test-payments-secret",
+        INTERNAL_API_KEY="test-internal-key",
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        # 2 minutes later: still waiting for analysis (up to 10 min)
+        assert (
+            run_crm_sync_tick(
+                get_session_factory(),
+                sync_settings,
+                now=now + timedelta(minutes=2),
+                http_client=http_client,
+            )
+            == 0
+        )
+        # 11 minutes later: sends done_no_analysis, NEVER sends browser_test
+        assert (
+            run_crm_sync_tick(
+                get_session_factory(),
+                sync_settings,
+                now=now + timedelta(minutes=11),
+                http_client=http_client,
+            )
+            == 1
+        )
+
+    assert sent_ids == [str(done_no_analysis.id)]
 
 
 def test_two_workers_at_once_claim_only_one_call(db_session: Session) -> None:
@@ -235,18 +463,15 @@ def test_crash_after_claim_uses_same_idempotency_key_and_marks_needs_review(
     assert call.status == "dialing"
     assert call.provider_call_id is None
 
-    # Another tick before 2 minutes must NOT redial
     assert run_worker_tick(get_session_factory(), provider, get_settings(), now=open_now) == 0
     assert len(provider.seen_keys) == 1
 
-    # After 3 minutes (< 30 min): cleanup retries with the EXACT same idempotency_key
     run_stuck_call_cleanup(
         get_session_factory(), provider, get_settings(), now=open_now + timedelta(minutes=3)
     )
     assert len(provider.seen_keys) == 2
     assert provider.seen_keys[0] == provider.seen_keys[1]
 
-    # If still no provider_call_id after 31 min -> needs_review, never redials again
     run_stuck_call_cleanup(
         get_session_factory(), provider, get_settings(), now=open_now + timedelta(minutes=31)
     )
@@ -277,7 +502,6 @@ def test_webhook_bad_sig_repeated_out_of_order_and_no_call_started(
     )
     call = db_session.query(Call).one()
 
-    # Bad signature -> 401
     bad_body = json_bytes({"event": "call_ended", "call": {}})
     r_bad = client.post(
         "/v1/webhooks/retell",
@@ -286,7 +510,6 @@ def test_webhook_bad_sig_repeated_out_of_order_and_no_call_started(
     )
     assert r_bad.status_code == 401
 
-    # Out of order: call_analyzed arrives first (no call_started ever!)
     analyzed_body = json_bytes(
         {
             "event": "call_analyzed",
@@ -296,7 +519,10 @@ def test_webhook_bad_sig_repeated_out_of_order_and_no_call_started(
                 "disconnection_reason": "agent_hangup",
                 "call_analysis": {
                     "call_summary": "Wants to start soon.",
-                    "custom_analysis_data": {"outcome": "Highly interested"},
+                    "custom_analysis_data": {
+                        "outcome": "Highly interested",
+                        "wants_booking_link": True,
+                    },
                 },
             },
         }
@@ -311,7 +537,6 @@ def test_webhook_bad_sig_repeated_out_of_order_and_no_call_started(
     )
     assert r1.status_code == 200
 
-    # Duplicate call_analyzed is ignored
     r_dup = client.post(
         "/v1/webhooks/retell",
         content=analyzed_body,
@@ -322,7 +547,6 @@ def test_webhook_bad_sig_repeated_out_of_order_and_no_call_started(
     )
     assert r_dup.status_code == 200
 
-    # Late call_ended enriches duration without overwriting outcome
     ended_body = json_bytes(
         {
             "event": "call_ended",
@@ -349,6 +573,7 @@ def test_webhook_bad_sig_repeated_out_of_order_and_no_call_started(
     call = db_session.query(Call).one()
     assert call.status == "done"
     assert call.outcome == "Highly interested"
+    assert call.wants_booking_link is True
     assert call.duration_seconds == 125
     assert call.started_at is None
     assert float(call.cost_usd or 0) > 0
@@ -445,7 +670,7 @@ def test_not_interested_suppresses_and_cancels_queued(
 
 def test_followup_cancels_queued_retry(client: TestClient, db_session: Session) -> None:
     retell_secret = get_settings().retell_api_key
-    apex_secret = get_settings().apex_signing_secret
+    crm_secret = get_settings().crm_inbound_secret
     open_now = datetime(2026, 12, 24, 13, 0, tzinfo=UTC)
     ingest_lead_created(
         db_session,
@@ -486,22 +711,29 @@ def test_followup_cancels_queued_retry(client: TestClient, db_session: Session) 
     retry = db_session.query(Call).filter(Call.attempt == 2).one()
     assert retry.status == "queued"
 
-    fu_body = json_bytes({"external_ids": ["na-1"]})
-    r = client.post(
-        "/v1/crm/followups", content=fu_body, headers=signed_headers(apex_secret, fu_body)
+    fu_body = json_bytes(
+        {
+            "event": "followup.done",
+            "event_id": "followup-331",
+            "external_id": "na-1",
+            "advisor": "advisor@amdari.io",
+        }
     )
-    assert r.status_code == 200
+    r = client.post(
+        "/v1/webhooks/crm", content=fu_body, headers=signed_headers(crm_secret, fu_body)
+    )
+    assert r.status_code == 202
     db_session.expire_all()
     assert db_session.get(Call, retry.id).status == "cancelled"  # type: ignore[union-attr]
 
 
 def test_payment_cancels_queued_first_call(client: TestClient, db_session: Session) -> None:
-    apex_secret = get_settings().apex_signing_secret
+    crm_secret = get_settings().crm_inbound_secret
     pay_secret = get_settings().payments_signing_secret
 
-    lead_body = json_bytes(_lead_payload("evt-pc-lead", "pc-1", "+442079460903"))
+    lead_body = json_bytes(_crm_lead_payload("evt-pc-lead", "pc-1", "+442079460903"))
     r1 = client.post(
-        "/v1/events/lead-created", content=lead_body, headers=signed_headers(apex_secret, lead_body)
+        "/v1/webhooks/crm", content=lead_body, headers=signed_headers(crm_secret, lead_body)
     )
     assert r1.status_code == 202
     first_id = r1.json()["call_id"]
@@ -515,7 +747,7 @@ def test_payment_cancels_queued_first_call(client: TestClient, db_session: Sessi
                 "amount_minor": 50000,
                 "currency": "GBP",
             },
-            "lead": _lead_payload("x", "pc-1", "+442079460903")["lead"],
+            "lead": _crm_lead_payload("x", "pc-1", "+442079460903")["lead"],
         }
     )
     r_pending = client.post(
@@ -538,7 +770,7 @@ def test_payment_cancels_queued_first_call(client: TestClient, db_session: Sessi
                 "amount_minor": 50000,
                 "currency": "GBP",
             },
-            "lead": _lead_payload("x", "pc-1", "+442079460903")["lead"],
+            "lead": _crm_lead_payload("x", "pc-1", "+442079460903")["lead"],
         }
     )
     r_ok = client.post(
@@ -598,9 +830,9 @@ def test_credit_exhausted_pauses_system(client: TestClient, db_session: Session)
 
 
 def test_invalid_phone_creates_blocked_call(client: TestClient) -> None:
-    secret = get_settings().apex_signing_secret
-    body = json_bytes(_lead_payload("evt-inv", "inv-1", "not-a-phone"))
-    r = client.post("/v1/events/lead-created", content=body, headers=signed_headers(secret, body))
+    secret = get_settings().crm_inbound_secret
+    body = json_bytes(_crm_lead_payload("evt-inv", "inv-1", "not-a-phone"))
+    r = client.post("/v1/webhooks/crm", content=body, headers=signed_headers(secret, body))
     assert r.status_code == 202
     assert r.json()["status"] == "blocked"
     assert r.json()["reason"] == "Invalid phone number"
@@ -779,13 +1011,15 @@ def test_config_validation_for_modes() -> None:
     s_live = Settings(
         _env_file=None,
         DATABASE_URL="postgresql+psycopg://localhost/db",
-        APEX_SIGNING_SECRET="a",
+        CRM_INBOUND_SECRET="a",
+        CRM_WEBHOOK_URL="https://crm.example/hook",
+        CRM_OUTBOUND_SECRET="",
         PAYMENTS_SIGNING_SECRET="b",
         INTERNAL_API_KEY="c",
         RETELL_API_KEY="",
         CALL_MODE="live",
     )
-    with pytest.raises(ValueError, match="RETELL_API_KEY"):
+    with pytest.raises(ValueError, match="CRM_OUTBOUND_SECRET"):
         s_live.validate_for_mode()
 
 
@@ -842,15 +1076,44 @@ def test_test_mode_never_dials_unlisted_number(db_session: Session, monkeypatch)
     assert db_session.get(Call, call.id).block_reason == "Not a test number"  # type: ignore[union-attr]
 
 
-def test_simulate_routes_absent_outside_simulate_mode(client: TestClient, monkeypatch) -> None:
+def test_simulate_routes_and_resend_to_crm(
+    client: TestClient, db_session: Session, monkeypatch
+) -> None:
+    headers = {"X-Internal-Api-Key": "test-internal-key", "X-User-Email": "admin@amdari.io"}
+    open_now = datetime(2026, 12, 24, 13, 0, tzinfo=UTC)
+    ingest_lead_created(
+        db_session,
+        LeadCreatedEvent(
+            event_id="evt-rs-1",
+            lead=LeadPayload(
+                external_id="rs-1",
+                first_name="Ada",
+                phone="+442079460970",
+                country="GB",
+                consent=True,
+            ),
+        ),
+        now=open_now,
+    )
+    call = db_session.query(Call).one()
+    call.status = "done"
+    call.outcome = "Interested"
+    call.crm_synced_at = open_now
+    call.crm_attempts = 2
+    db_session.commit()
+
+    r_resend = client.post(f"/internal/calls/{call.id}/resend-to-crm", headers=headers)
+    assert r_resend.status_code == 200
+    db_session.expire_all()
+    call = db_session.get(Call, call.id)  # type: ignore[assignment]
+    assert call.crm_synced_at is None
+    assert call.crm_attempts == 0
+
     monkeypatch.setenv("CALL_MODE", "live")
     get_settings.cache_clear()
-    r = client.post(
-        "/internal/demo/lead",
-        json={"name": "Ada"},
-        headers={"X-Internal-Api-Key": "test-internal-key"},
-    )
+    r = client.post("/internal/demo/lead", json={"name": "Ada"}, headers=headers)
     assert r.status_code == 404
+    assert client.post("/internal/browser-test", headers=headers).status_code == 404
 
 
 def test_opening_line_and_na_start_validation(client: TestClient) -> None:

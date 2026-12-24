@@ -217,3 +217,61 @@ def test_uk_and_us_hours_across_dst_changes(db_session: Session) -> None:
     assert next_allowed_time(us_winter, "NA", both, settings_row) == datetime(
         2026, 11, 2, 17, 0, tzinfo=UTC
     )
+
+
+def test_old_lead_blocked_in_test_and_live_but_queue_wait_ignored(db_session: Session) -> None:
+    from datetime import timedelta
+
+    settings_row = get_or_create_settings(db_session)
+    received_at = datetime(2026, 12, 24, 13, 0, tzinfo=UTC)
+
+    # Lead created 3 days before received_at -> blocked in test and live modes
+    old_lead = _make_lead(db_session, external_id="old-1", phone_e164="+442079460990")
+    old_lead.crm_created_at = received_at - timedelta(days=3)
+    call_old = _make_call(old_lead)
+    call_old.created_at = received_at
+    db_session.flush()
+
+    res_live = can_call(
+        db_session,
+        call_old,
+        old_lead,
+        settings_row,
+        received_at,
+        mode="live",
+        lead_max_age_hours=24,
+    )
+    assert res_live.decision == "blocked"
+    assert res_live.reason == "Old lead"
+
+    res_test = can_call(
+        db_session,
+        call_old,
+        old_lead,
+        settings_row,
+        received_at,
+        mode="test",
+        test_numbers={"+442079460990"},
+        lead_max_age_hours=24,
+    )
+    assert res_test.decision == "blocked"
+    assert res_test.reason == "Old lead"
+
+    # Fresh lead that sat in our OWN queue for 48 hours -> NOT blocked as Old lead
+    fresh_lead = _make_lead(db_session, external_id="fresh-1", phone_e164="+442079460991")
+    fresh_lead.crm_created_at = received_at - timedelta(minutes=5)
+    call_queued = _make_call(fresh_lead)
+    call_queued.created_at = received_at
+    later_now = received_at + timedelta(hours=48)
+    db_session.flush()
+
+    res_after_wait = can_call(
+        db_session,
+        call_queued,
+        fresh_lead,
+        settings_row,
+        later_now,
+        mode="live",
+        lead_max_age_hours=24,
+    )
+    assert res_after_wait.decision == "ok"

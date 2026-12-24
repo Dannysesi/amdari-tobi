@@ -8,7 +8,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.constants import FIRST_CALL_OUTCOMES, FOLLOWUP_PRIORITY_ORDER
+from app.constants import CRM_SYNC_STATUSES, FIRST_CALL_OUTCOMES, FOLLOWUP_PRIORITY_ORDER
 from app.db import get_db
 from app.models import Call, Event, Lead
 from app.schemas import (
@@ -73,6 +73,9 @@ def _to_summary(call: Call, lead: Lead) -> CallSummaryOut:
         cost_usd=float(call.cost_usd) if call.cost_usd is not None else None,
         followed_up_at=call.followed_up_at,
         followed_up_by=call.followed_up_by,
+        crm_synced_at=call.crm_synced_at,
+        crm_attempts=call.crm_attempts,
+        crm_last_error=call.crm_last_error,
     )
 
 
@@ -86,12 +89,28 @@ def _build_health(db: Session) -> dict[str, object]:
     except Exception:
         db_ok = False
 
-    last_apex = (
+    last_crm_in = (
         db.query(Event.created_at)
-        .filter(Event.name == "lead.created")
+        .filter(Event.direction == "CRM → Calls")
         .order_by(Event.created_at.desc())
         .first()
     )
+    last_crm_out = (
+        db.query(Call.crm_synced_at)
+        .filter(Call.crm_synced_at.is_not(None))
+        .order_by(Call.crm_synced_at.desc())
+        .first()
+    )
+    crm_pending = (
+        db.query(Call.id)
+        .filter(
+            Call.status.in_(CRM_SYNC_STATUSES),
+            Call.type != "browser_test",
+            Call.crm_synced_at.is_(None),
+        )
+        .count()
+    )
+    crm_configured = bool(settings.crm_webhook_url.strip())
     last_payment = (
         db.query(Event.created_at)
         .filter(Event.name == "payment.confirmed")
@@ -116,8 +135,16 @@ def _build_health(db: Session) -> dict[str, object]:
             "ok": worker_ok,
             "last_heartbeat_at": heartbeat.isoformat() if heartbeat else None,
         },
-        "apex": {
-            "last_event_at": last_apex[0].isoformat() if last_apex else None,
+        "crm_inbound": {
+            "last_event_at": last_crm_in[0].isoformat() if last_crm_in else None,
+        },
+        "crm_outbound": {
+            "configured": crm_configured,
+            "status": "connected" if crm_configured and last_crm_out else (
+                "waiting" if crm_configured else "not_connected"
+            ),
+            "last_delivered_at": last_crm_out[0].isoformat() if last_crm_out else None,
+            "pending_count": crm_pending,
         },
         "payments": {
             "last_event_at": last_payment[0].isoformat() if last_payment else None,
@@ -134,7 +161,11 @@ def overview(db: Session = Depends(get_db)) -> dict[str, object]:
     since = now - timedelta(days=7)
     done_calls = (
         db.query(Call)
-        .filter(Call.status == "done", Call.ended_at >= since)
+        .filter(
+            Call.status == "done",
+            Call.type != "browser_test",
+            Call.ended_at >= since,
+        )
         .all()
     )
     connected = [c for c in done_calls if c.outcome not in {"No answer", "Wrong number", None}]
@@ -196,7 +227,7 @@ def list_calls(
     query = (
         db.query(Call, Lead)
         .join(Lead, Lead.id == Call.lead_id)
-        .filter(Call.status == "done", Call.type != "onboarding")
+        .filter(Call.status == "done", Call.type.notin_(("onboarding", "browser_test")))
     )
     if outcome:
         query = query.filter(Call.outcome == outcome)
@@ -233,6 +264,9 @@ def get_call_detail(call_id: uuid.UUID, db: Session = Depends(get_db)) -> CallDe
         recording_url=call.recording_url,
         disconnection_reason=call.disconnection_reason,
         provider_call_id=call.provider_call_id,
+        wants_booking_link=call.wants_booking_link,
+        callback_at=call.callback_at,
+        do_not_call=call.do_not_call,
     )
 
 
@@ -246,7 +280,7 @@ def list_followups(
         .join(Lead, Lead.id == Call.lead_id)
         .filter(
             Call.status == "done",
-            Call.type != "onboarding",
+            Call.type.notin_(("onboarding", "browser_test")),
             Call.outcome != "Not interested",
         )
         .all()
@@ -520,6 +554,56 @@ def resume_system(
     return {"ok": True, "paused": False}
 
 
+@router.post("/calls/{call_id}/resend-to-crm")
+def resend_to_crm(
+    call_id: uuid.UUID,
+    user_email: str = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    call = db.get(Call, call_id)
+    if call is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Call not found")
+    if call.type == "browser_test":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Browser test calls are never sent to the CRM",
+        )
+    if call.status not in CRM_SYNC_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Call in status {call.status} is not ready to send to the CRM",
+        )
+    lead = db.get(Lead, call.lead_id)
+    call.crm_synced_at = None
+    call.crm_attempts = 0
+    call.crm_next_try_at = datetime.now(UTC)
+    call.crm_last_error = None
+    db.add(
+        Event(
+            direction="Calls → CRM",
+            name="call.completed.retry_requested",
+            person=f"{lead.first_name} {lead.last_name or ''}".strip() if lead else None,
+            result=f"Queued resend to CRM ({user_email})",
+            is_problem=False,
+        )
+    )
+    db.commit()
+    return {"ok": True}
+
+
+def _require_browser_test_mode() -> None:
+    if get_settings().call_mode not in {"simulate", "test"}:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+
+
+@router.post("/browser-test", dependencies=[Depends(_require_browser_test_mode)])
+def browser_test_seam() -> dict[str, object]:
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="Retell browser test calls are implemented in Phase 3A",
+    )
+
+
 def _require_simulate_mode() -> None:
     if get_settings().call_mode != "simulate":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
@@ -546,6 +630,7 @@ def demo_lead(payload: DemoLeadRequest, db: Session = Depends(get_db)) -> dict[s
             country=country,
             programme=payload.programme or "Data Analytics",
             source=payload.source or "Organic",
+            created_at=datetime.now(UTC),
             consent=payload.consent,
             consent_wording="Demo consent text",
             consent_at=datetime.now(UTC),

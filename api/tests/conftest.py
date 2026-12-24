@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 
 os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://localhost:5432/amdari_calls_test")
 os.environ.setdefault("CALL_MODE", "simulate")
-os.environ.setdefault("APEX_SIGNING_SECRET", "test-apex-secret")
+os.environ.setdefault("CRM_INBOUND_SECRET", "test-crm-inbound-secret")
+os.environ.setdefault("CRM_OUTBOUND_SECRET", "test-crm-outbound-secret")
 os.environ.setdefault("PAYMENTS_SIGNING_SECRET", "test-payments-secret")
 os.environ.setdefault("INTERNAL_API_KEY", "test-internal-key")
 os.environ.setdefault("RETELL_API_KEY", "test-retell-key")
