@@ -1,0 +1,635 @@
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.constants import FIRST_CALL_OUTCOMES, FOLLOWUP_PRIORITY_ORDER
+from app.db import get_db
+from app.models import Call, Event, Lead
+from app.schemas import (
+    CallDetailOut,
+    CallSummaryOut,
+    DemoLeadRequest,
+    LeadCreatedEvent,
+    LeadPayload,
+    PauseRequest,
+    PaymentConfirmedEvent,
+    PaymentPayload,
+    SettingsUpdate,
+)
+from app.security import verify_internal_api_key
+from app.services.eligibility import get_or_create_settings
+from app.services.intake import ingest_lead_created, ingest_payment_confirmed
+from app.services.outcomes import cancel_queued_for_lead, next_step_for_call
+
+PAGE_SIZE = 50
+
+
+def require_internal_auth(request: Request) -> str:
+    settings = get_settings()
+    provided = request.headers.get("X-Internal-Api-Key") or ""
+    if not verify_internal_api_key(settings.internal_api_key, provided):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
+    return (request.headers.get("X-User-Email") or "system").strip()
+
+
+router = APIRouter(
+    prefix="/internal",
+    tags=["dashboard"],
+    dependencies=[Depends(require_internal_auth)],
+)
+
+
+def _to_summary(call: Call, lead: Lead) -> CallSummaryOut:
+    return CallSummaryOut(
+        id=call.id,
+        lead_id=lead.id,
+        external_id=lead.external_id,
+        lead_name=f"{lead.first_name} {lead.last_name or ''}".strip(),
+        phone_e164=lead.phone_e164,
+        email=lead.email,
+        country=lead.country,
+        region=lead.region,
+        programme=lead.programme,
+        source=lead.source,
+        type=call.type,
+        attempt=call.attempt,
+        status=call.status,
+        scheduled_at=call.scheduled_at,
+        started_at=call.started_at,
+        ended_at=call.ended_at,
+        block_reason=call.block_reason,
+        outcome=call.outcome,
+        summary=call.summary,
+        main_concern=call.main_concern,
+        start_timeline=call.start_timeline,
+        next_step=next_step_for_call(call),
+        duration_seconds=call.duration_seconds,
+        cost_usd=float(call.cost_usd) if call.cost_usd is not None else None,
+        followed_up_at=call.followed_up_at,
+        followed_up_by=call.followed_up_by,
+    )
+
+
+def _build_health(db: Session) -> dict[str, object]:
+    settings = get_settings()
+    settings_row = get_or_create_settings(db)
+    now = datetime.now(UTC)
+    db_ok = True
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception:
+        db_ok = False
+
+    last_apex = (
+        db.query(Event.created_at)
+        .filter(Event.name == "lead.created")
+        .order_by(Event.created_at.desc())
+        .first()
+    )
+    last_payment = (
+        db.query(Event.created_at)
+        .filter(Event.name == "payment.confirmed")
+        .order_by(Event.created_at.desc())
+        .first()
+    )
+    last_retell = (
+        db.query(Event.created_at)
+        .filter(Event.direction == "Retell → Calls")
+        .order_by(Event.created_at.desc())
+        .first()
+    )
+    heartbeat = settings_row.worker_heartbeat_at
+    worker_ok = bool(heartbeat and (now - heartbeat) <= timedelta(seconds=60))
+
+    return {
+        "call_mode": settings.call_mode,
+        "paused": settings_row.paused,
+        "pause_reason": settings_row.pause_reason,
+        "database": {"ok": db_ok},
+        "worker": {
+            "ok": worker_ok,
+            "last_heartbeat_at": heartbeat.isoformat() if heartbeat else None,
+        },
+        "apex": {
+            "last_event_at": last_apex[0].isoformat() if last_apex else None,
+        },
+        "payments": {
+            "last_event_at": last_payment[0].isoformat() if last_payment else None,
+        },
+        "retell": {
+            "last_event_at": last_retell[0].isoformat() if last_retell else None,
+        },
+    }
+
+
+@router.get("/overview")
+def overview(db: Session = Depends(get_db)) -> dict[str, object]:
+    now = datetime.now(UTC)
+    since = now - timedelta(days=7)
+    done_calls = (
+        db.query(Call)
+        .filter(Call.status == "done", Call.ended_at >= since)
+        .all()
+    )
+    connected = [c for c in done_calls if c.outcome not in {"No answer", "Wrong number", None}]
+    first_calls = [c for c in done_calls if c.type != "onboarding"]
+    total_seconds = sum((c.duration_seconds or 0) for c in connected)
+    total_cost = sum((float(c.cost_usd) for c in done_calls if c.cost_usd is not None), 0.0)
+    followups_waiting = sum(
+        1
+        for c in first_calls
+        if c.followed_up_at is None and c.outcome not in {"Not interested", None}
+    )
+    interested = sum(
+        1 for c in first_calls if c.outcome in {"Interested", "Highly interested"}
+    )
+    asked_person = sum(1 for c in first_calls if c.outcome == "Asked for a person")
+
+    outcome_counts = {o: sum(1 for c in first_calls if c.outcome == o) for o in FIRST_CALL_OUTCOMES}
+    queue_count = (
+        db.query(Call.id)
+        .filter(Call.status.in_(("queued", "dialing", "in_call")))
+        .count()
+    )
+    settings_row = get_or_create_settings(db)
+    settings = get_settings()
+
+    return {
+        "call_mode": settings.call_mode,
+        "paused": settings_row.paused,
+        "pause_reason": settings_row.pause_reason,
+        "queue_count": queue_count,
+        "kpis": {
+            "calls_made": len(done_calls),
+            "connected_count": len(connected),
+            "connected_pct": (
+                round(len(connected) / len(done_calls) * 100) if done_calls else None
+            ),
+            "interested_count": interested,
+            "asked_person_count": asked_person,
+            "avg_connected_minutes": (
+                round((total_seconds / 60.0) / len(connected), 1) if connected else None
+            ),
+            "followups_waiting": followups_waiting,
+            "cost_per_call_usd": round(total_cost / len(done_calls), 2) if done_calls else None,
+            "cost_per_connected_usd": round(total_cost / len(connected), 2) if connected else None,
+        },
+        "outcomes": [
+            {"outcome": name, "count": outcome_counts[name]} for name in FIRST_CALL_OUTCOMES
+        ],
+        "health": _build_health(db),
+    }
+
+
+@router.get("/calls")
+def list_calls(
+    outcome: str | None = None,
+    page: int = Query(default=1, ge=1),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    query = (
+        db.query(Call, Lead)
+        .join(Lead, Lead.id == Call.lead_id)
+        .filter(Call.status == "done", Call.type != "onboarding")
+    )
+    if outcome:
+        query = query.filter(Call.outcome == outcome)
+    total = query.count()
+    rows = (
+        query.order_by(Call.ended_at.desc().nullslast(), Call.created_at.desc())
+        .offset((page - 1) * PAGE_SIZE)
+        .limit(PAGE_SIZE)
+        .all()
+    )
+    return {
+        "page": page,
+        "page_size": PAGE_SIZE,
+        "total": total,
+        "items": [_to_summary(c, lead).model_dump(mode="json") for c, lead in rows],
+    }
+
+
+@router.get("/calls/{call_id}", response_model=CallDetailOut)
+def get_call_detail(call_id: uuid.UUID, db: Session = Depends(get_db)) -> CallDetailOut:
+    row = (
+        db.query(Call, Lead)
+        .join(Lead, Lead.id == Call.lead_id)
+        .filter(Call.id == call_id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Call not found")
+    call, lead = row
+    base = _to_summary(call, lead)
+    return CallDetailOut(
+        **base.model_dump(),
+        transcript=call.transcript,
+        recording_url=call.recording_url,
+        disconnection_reason=call.disconnection_reason,
+        provider_call_id=call.provider_call_id,
+    )
+
+
+@router.get("/followups")
+def list_followups(
+    page: int = Query(default=1, ge=1),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    rows = (
+        db.query(Call, Lead)
+        .join(Lead, Lead.id == Call.lead_id)
+        .filter(
+            Call.status == "done",
+            Call.type != "onboarding",
+            Call.outcome != "Not interested",
+        )
+        .all()
+    )
+
+    def _sort_key(item: tuple[Call, Lead]) -> tuple[int, int, float]:
+        call = item[0]
+        followed = 1 if call.followed_up_at else 0
+        try:
+            prio = FOLLOWUP_PRIORITY_ORDER.index(call.outcome or "")
+        except ValueError:
+            prio = len(FOLLOWUP_PRIORITY_ORDER)
+        ts = -(call.ended_at or call.created_at).timestamp()
+        return (followed, prio, ts)
+
+    rows.sort(key=_sort_key)
+    total = len(rows)
+    sliced = rows[(page - 1) * PAGE_SIZE : page * PAGE_SIZE]
+    return {
+        "page": page,
+        "page_size": PAGE_SIZE,
+        "total": total,
+        "items": [_to_summary(c, lead).model_dump(mode="json") for c, lead in sliced],
+    }
+
+
+@router.get("/onboarding")
+def list_onboarding(
+    page: int = Query(default=1, ge=1),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    query = (
+        db.query(Call, Lead)
+        .join(Lead, Lead.id == Call.lead_id)
+        .filter(Call.status == "done", Call.type == "onboarding")
+    )
+    total = query.count()
+    rows = (
+        query.order_by(Call.ended_at.desc().nullslast(), Call.created_at.desc())
+        .offset((page - 1) * PAGE_SIZE)
+        .limit(PAGE_SIZE)
+        .all()
+    )
+    return {
+        "page": page,
+        "page_size": PAGE_SIZE,
+        "total": total,
+        "items": [_to_summary(c, lead).model_dump(mode="json") for c, lead in rows],
+    }
+
+
+@router.get("/queue")
+def list_queue(db: Session = Depends(get_db)) -> dict[str, object]:
+    settings_row = get_or_create_settings(db)
+    active = (
+        db.query(Call, Lead)
+        .join(Lead, Lead.id == Call.lead_id)
+        .filter(Call.status.in_(("dialing", "in_call", "queued", "needs_review")))
+        .order_by(Call.scheduled_at.asc(), Call.created_at.asc())
+        .limit(200)
+        .all()
+    )
+    blocked = (
+        db.query(Call, Lead)
+        .join(Lead, Lead.id == Call.lead_id)
+        .filter(Call.status == "blocked")
+        .order_by(Call.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    return {
+        "paused": settings_row.paused,
+        "max_lines": settings_row.max_lines,
+        "active": [_to_summary(c, lead).model_dump(mode="json") for c, lead in active],
+        "blocked": [_to_summary(c, lead).model_dump(mode="json") for c, lead in blocked],
+    }
+
+
+@router.get("/events")
+def list_events(
+    page: int = Query(default=1, ge=1),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    query = db.query(Event)
+    total = query.count()
+    rows = (
+        query.order_by(Event.created_at.desc())
+        .offset((page - 1) * PAGE_SIZE)
+        .limit(PAGE_SIZE)
+        .all()
+    )
+    return {
+        "page": page,
+        "page_size": PAGE_SIZE,
+        "total": total,
+        "items": [
+            {
+                "id": str(e.id),
+                "direction": e.direction,
+                "name": e.name,
+                "person": e.person,
+                "result": e.result,
+                "is_problem": e.is_problem,
+                "created_at": e.created_at.isoformat(),
+            }
+            for e in rows
+        ],
+    }
+
+
+@router.get("/settings")
+def get_settings_endpoint(db: Session = Depends(get_db)) -> dict[str, object]:
+    row = get_or_create_settings(db)
+    db.commit()
+    app_settings = get_settings()
+    return {
+        "call_mode": app_settings.call_mode,
+        "paused": row.paused,
+        "pause_reason": row.pause_reason,
+        "max_lines": row.max_lines,
+        "eu_start": row.eu_start.strftime("%H:%M"),
+        "eu_end": row.eu_end.strftime("%H:%M"),
+        "na_start": row.na_start.strftime("%H:%M"),
+        "na_end": row.na_end.strftime("%H:%M"),
+        "enabled_countries": row.enabled_countries,
+        "max_attempts": row.max_attempts,
+        "phone_rates": row.phone_rates,
+        "opening_line": row.opening_line,
+    }
+
+
+@router.put("/settings")
+def update_settings_endpoint(
+    payload: SettingsUpdate,
+    user_email: str = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    row = get_or_create_settings(db)
+    for field_name in (
+        "max_lines",
+        "eu_start",
+        "eu_end",
+        "na_start",
+        "na_end",
+        "enabled_countries",
+        "max_attempts",
+        "phone_rates",
+        "opening_line",
+    ):
+        val = getattr(payload, field_name)
+        if val is not None:
+            setattr(row, field_name, val)
+
+    db.add(
+        Event(
+            direction="Calls",
+            name="settings.updated",
+            person=user_email,
+            result="Updated calling rules",
+            is_problem=False,
+        )
+    )
+    db.commit()
+    return get_settings_endpoint(db)
+
+
+@router.get("/health")
+def health(db: Session = Depends(get_db)) -> dict[str, object]:
+    return _build_health(db)
+
+
+@router.post("/calls/{call_id}/follow-up")
+def mark_follow_up(
+    call_id: uuid.UUID,
+    user_email: str = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    call = db.get(Call, call_id)
+    if call is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Call not found")
+    lead = db.get(Lead, call.lead_id)
+    now = datetime.now(UTC)
+    call.followed_up_at = now
+    call.followed_up_by = user_email
+    cancelled = cancel_queued_for_lead(db, call.lead_id, "Advisor followed up")
+    db.add(
+        Event(
+            direction="CRM → Calls",
+            name="followup.done",
+            person=f"{lead.first_name} {lead.last_name or ''}".strip() if lead else None,
+            result=f"Advisor followed up ({user_email})",
+            is_problem=False,
+        )
+    )
+    db.commit()
+    return {"ok": True, "cancelled_retries": cancelled}
+
+
+@router.post("/calls/{call_id}/cancel")
+def cancel_call(
+    call_id: uuid.UUID,
+    user_email: str = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    call = db.get(Call, call_id)
+    if call is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Call not found")
+    if call.status != "queued":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot cancel call in status {call.status}",
+        )
+    lead = db.get(Lead, call.lead_id)
+    call.status = "cancelled"
+    call.summary = f"Cancelled by {user_email}"
+    db.add(
+        Event(
+            direction="Calls",
+            name="call.cancelled",
+            person=f"{lead.first_name} {lead.last_name or ''}".strip() if lead else None,
+            result=f"Cancelled by {user_email}",
+            is_problem=False,
+        )
+    )
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/pause")
+def pause_system(
+    payload: PauseRequest | None = None,
+    user_email: str = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    row = get_or_create_settings(db)
+    reason = (payload.reason if payload and payload.reason else "Paused by an admin").strip()
+    row.paused = True
+    row.pause_reason = reason
+    db.add(
+        Event(
+            direction="Calls",
+            name="system.paused",
+            person=user_email,
+            result=f"Paused: {reason}",
+            is_problem=True,
+        )
+    )
+    db.commit()
+    return {"ok": True, "paused": True, "pause_reason": reason}
+
+
+@router.post("/resume")
+def resume_system(
+    user_email: str = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    row = get_or_create_settings(db)
+    row.paused = False
+    row.pause_reason = None
+    row.consecutive_failures = 0
+    db.add(
+        Event(
+            direction="Calls",
+            name="system.resumed",
+            person=user_email,
+            result="Saved calls are going out",
+            is_problem=False,
+        )
+    )
+    db.commit()
+    return {"ok": True, "paused": False}
+
+
+def _require_simulate_mode() -> None:
+    if get_settings().call_mode != "simulate":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+
+
+@router.post("/demo/lead", dependencies=[Depends(_require_simulate_mode)])
+def demo_lead(payload: DemoLeadRequest, db: Session = Depends(get_db)) -> dict[str, object]:
+    suffix = uuid.uuid4().hex[:8]
+    full_name = (payload.name or "Ada Marsh").strip()
+    parts = full_name.split(" ", 1)
+    country = payload.country or ("US" if payload.region == "NA" else "GB")
+    phone = payload.phone or (
+        f"+1212555{int(suffix[:4], 16) % 9000 + 1000}"
+        if payload.region == "NA"
+        else f"+44207946{int(suffix[:4], 16) % 9000 + 1000:04d}"
+    )
+    evt = LeadCreatedEvent(
+        event_id=f"demo-lead-{suffix}",
+        lead=LeadPayload(
+            external_id=f"demo-{suffix}",
+            first_name=parts[0],
+            last_name=parts[1] if len(parts) > 1 else None,
+            phone=phone,
+            country=country,
+            programme=payload.programme or "Data Analytics",
+            source=payload.source or "Organic",
+            consent=payload.consent,
+            consent_wording="Demo consent text",
+            consent_at=datetime.now(UTC),
+            consent_source="https://demo.local/form",
+        ),
+    )
+    res = ingest_lead_created(db, evt)
+    return res.model_dump(mode="json")
+
+
+@router.post("/demo/payment", dependencies=[Depends(_require_simulate_mode)])
+def demo_payment(db: Session = Depends(get_db)) -> dict[str, object]:
+    suffix = uuid.uuid4().hex[:8]
+    evt = PaymentConfirmedEvent(
+        event_id=f"demo-pay-{suffix}",
+        payment=PaymentPayload(
+            payment_id=f"pay-demo-{suffix}",
+            status="successful",
+            amount_minor=50000,
+            currency="GBP",
+            paid_at=datetime.now(UTC),
+        ),
+        lead=LeadPayload(
+            external_id=f"demo-onb-{suffix}",
+            first_name="Clara",
+            last_name="Boyd",
+            phone=f"+44207946{int(suffix[:4], 16) % 9000 + 1000:04d}",
+            country="GB",
+            programme="Data Analytics",
+            source="Organic",
+            consent=True,
+            consent_wording="Demo consent text",
+            consent_at=datetime.now(UTC),
+            consent_source="https://demo.local/form",
+        ),
+    )
+    res = ingest_payment_confirmed(db, evt)
+    return res.model_dump(mode="json")
+
+
+@router.post("/demo/burst", dependencies=[Depends(_require_simulate_mode)])
+def demo_burst(db: Session = Depends(get_db)) -> dict[str, object]:
+    names = [
+        "Ada Marsh", "Tobi Lark", "Priya Holt", "Musa Fenn",
+        "Clara Boyd", "Femi Stone", "Nora Quill", "Ivan Reed",
+        "Zainab Cole", "Leo Hart", "Ruth Vale", "Kofi Dunn",
+    ]
+    created = 0
+    for idx, name in enumerate(names):
+        res = demo_lead(
+            DemoLeadRequest(
+                name=name,
+                region="EU",
+                country="GB",
+                phone=f"+442079461{idx:03d}",
+                consent=True,
+            ),
+            db=db,
+        )
+        if not res.get("deduplicated"):
+            created += 1
+    return {"ok": True, "created": created}
+
+
+@router.post("/demo/repeat", dependencies=[Depends(_require_simulate_mode)])
+def demo_repeat(db: Session = Depends(get_db)) -> dict[str, object]:
+    last = (
+        db.query(Event)
+        .filter(Event.name == "lead.created", Event.external_event_id.is_not(None))
+        .order_by(Event.created_at.desc())
+        .first()
+    )
+    if last is None:
+        return demo_lead(DemoLeadRequest(name="Ada Marsh", region="EU"), db=db)
+    ext_id = (last.payload or {}).get("external_id", "demo-repeat")
+    evt = LeadCreatedEvent(
+        event_id=last.external_event_id or f"demo-repeat-{ext_id}",
+        lead=LeadPayload(
+            external_id=str(ext_id),
+            first_name=(last.person or "Ada").split(" ")[0],
+            phone="+442079460123",
+            country="GB",
+            consent=True,
+        ),
+    )
+    res = ingest_lead_created(db, evt)
+    return res.model_dump(mode="json")
