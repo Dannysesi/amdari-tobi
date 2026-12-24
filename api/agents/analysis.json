@@ -1,0 +1,103 @@
+{
+  "admissions": [
+    {
+      "name": "outcome",
+      "type": "enum",
+      "choices": [
+        "Highly interested",
+        "Interested",
+        "Needs more information",
+        "Undecided",
+        "Asked for a person",
+        "Callback requested",
+        "Not interested",
+        "No answer",
+        "Wrong number"
+      ],
+      "description": "Exact call outcome. Highly interested: wants to start soon and agreed to the Clarity session. Interested: positive but wants to start later or has a concern. Needs more information: asked a question the AI could not answer. Undecided: still exploring or unclear. Asked for a person: requested a human advisor. Callback requested: busy and gave a time to call back. Not interested: declined or asked not to be called again. No answer: did not reach a person. Wrong number: someone else's number."
+    },
+    {
+      "name": "right_person",
+      "type": "boolean",
+      "description": "True if the named person was on the line."
+    },
+    {
+      "name": "do_not_call",
+      "type": "boolean",
+      "description": "True if the person asked not to be called again."
+    },
+    {
+      "name": "main_concern",
+      "type": "string",
+      "description": "Their biggest worry or objection in a few words, or empty string."
+    },
+    {
+      "name": "start_timeline",
+      "type": "string",
+      "description": "When they would like to start, or empty string."
+    },
+    {
+      "name": "callback_at",
+      "type": "string",
+      "description": "Callback date and time as YYYY-MM-DD HH:MM in the lead's primary local timezone, or empty string."
+    },
+    {
+      "name": "wants_booking_link",
+      "type": "boolean",
+      "description": "True if they agreed to receive the Clarity session booking link."
+    },
+    {
+      "name": "help_needed",
+      "type": "string",
+      "description": "Empty for admissions calls."
+    }
+  ],
+  "onboarding": [
+    {
+      "name": "outcome",
+      "type": "enum",
+      "choices": [
+        "Onboarding explained",
+        "Needs help",
+        "No answer",
+        "Wrong number"
+      ],
+      "description": "Exact onboarding outcome. Onboarding explained: payment confirmed and intern knows next steps with nothing missing. Needs help: something is missing or they asked for billing/refund/programme help. No answer: did not reach a person. Wrong number: someone else's number."
+    },
+    {
+      "name": "right_person",
+      "type": "boolean",
+      "description": "True if the named person was on the line."
+    },
+    {
+      "name": "do_not_call",
+      "type": "boolean",
+      "description": "True if the person asked not to be called again."
+    },
+    {
+      "name": "main_concern",
+      "type": "string",
+      "description": "Their biggest worry or issue in a few words, or empty string."
+    },
+    {
+      "name": "start_timeline",
+      "type": "string",
+      "description": "Empty for onboarding calls."
+    },
+    {
+      "name": "callback_at",
+      "type": "string",
+      "description": "Callback date and time as YYYY-MM-DD HH:MM in their primary local timezone, or empty string."
+    },
+    {
+      "name": "wants_booking_link",
+      "type": "boolean",
+      "description": "False for onboarding calls."
+    },
+    {
+      "name": "help_needed",
+      "type": "string",
+      "description": "What is missing or what Participant Support needs to help with."
+    }
+  ]
+}

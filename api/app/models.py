@@ -48,6 +48,7 @@ class Lead(Base):
     timezones: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     programme: Mapped[str | None] = mapped_column(String(160), nullable=True)
     source: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    form_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
     crm_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     consent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     consent_wording: Mapped[str | None] = mapped_column(Text, nullable=True)

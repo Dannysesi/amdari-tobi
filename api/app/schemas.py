@@ -16,6 +16,7 @@ class LeadPayload(BaseModel):
     country: str | None = Field(default=None, max_length=8)
     programme: str | None = Field(default=None, max_length=160)
     source: str | None = Field(default=None, max_length=160)
+    form_name: str | None = Field(default=None, max_length=160)
     created_at: datetime | None = None
     consent: bool = False
     consent_wording: str | None = None

@@ -4,6 +4,7 @@ import logging
 import math
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -34,6 +35,78 @@ from app.voice.base import VoiceCallSnapshot
 logger = logging.getLogger(__name__)
 
 
+_KNOWLEDGE_DIR = Path(__file__).resolve().parents[2] / "knowledge"
+
+
+def format_form_time(submitted_at: datetime | None, now_utc: datetime) -> str:
+    """Return a natural plain-English phrase describing when the lead filled in the form."""
+    if submitted_at is None:
+        return "recently"
+    sub = submitted_at.astimezone(UTC) if submitted_at.tzinfo else submitted_at.replace(tzinfo=UTC)
+    now = now_utc.astimezone(UTC) if now_utc.tzinfo else now_utc.replace(tzinfo=UTC)
+    delta_seconds = max(0.0, (now - sub).total_seconds())
+    if delta_seconds < 120:
+        return "just now"
+    minutes = int(round(delta_seconds / 60))
+    if minutes < 60:
+        return f"{minutes} minutes ago"
+    hours = int(round(minutes / 60))
+    if hours == 1:
+        return "about an hour ago"
+    if hours < 24:
+        return f"{hours} hours ago"
+    days = int(round(hours / 24))
+    if days == 1:
+        return "yesterday"
+    return f"{days} days ago"
+
+
+def _strip_todo_lines(text: str) -> str:
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and "todo:" not in line.lower()
+    ]
+    return " ".join(lines).strip()
+
+
+def load_programme_info(programme: str | None) -> str:
+    """Read approved programme details for the given programme, omitting TODO placeholders."""
+    path = _KNOWLEDGE_DIR / "programmes.md"
+    if not path.exists() or not programme:
+        return ""
+    target = programme.strip().lower()
+    sections: dict[str, list[str]] = {}
+    current_heading = ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            current_heading = line[3:].strip().lower()
+            sections[current_heading] = []
+        elif current_heading and not line.startswith("# "):
+            sections[current_heading].append(line)
+
+    body = sections.get(target)
+    if not body:
+        return ""
+    return _strip_todo_lines("\n".join(body))
+
+
+def load_upcoming_sessions() -> str:
+    """Read approved upcoming session times from clarity.md, returning '' if only TODOs exist."""
+    path = _KNOWLEDGE_DIR / "clarity.md"
+    if not path.exists():
+        return ""
+    body: list[str] = []
+    in_sessions = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            in_sessions = "session times" in line.lower()
+            continue
+        if in_sessions:
+            body.append(line)
+    return _strip_todo_lines("\n".join(body))
+
+
 def build_dynamic_variables(
     lead: Lead,
     call: Call,
@@ -42,14 +115,21 @@ def build_dynamic_variables(
 ) -> dict[str, str]:
     """Return ONLY strings. Never send email, payment amount, or consent details."""
     first_name = lead.first_name.strip() or "there"
+    programme = (lead.programme or "our programme").strip()
+    form_name = (lead.form_name or lead.source or "enquiry").strip()
+    submitted_at = lead.crm_created_at or lead.created_at
     opening_line = settings_row.opening_line.replace("{name}", first_name)
     local_time_now = format_local_time(now_utc, list(lead.timezones or []))
     return {
         "first_name": first_name,
-        "programme": (lead.programme or "our programme").strip(),
+        "programme": programme,
         "opening_line": opening_line,
         "local_time_now": local_time_now,
         "call_type": call.type,
+        "form_name": form_name,
+        "form_time": format_form_time(submitted_at, now_utc),
+        "programme_info": load_programme_info(programme),
+        "upcoming_sessions": load_upcoming_sessions(),
     }
 
 

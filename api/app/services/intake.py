@@ -45,6 +45,7 @@ def _upsert_lead(db: Session, payload: LeadPayload) -> Lead:
     lead.timezones = parsed.timezones
     lead.programme = payload.programme.strip() if payload.programme else None
     lead.source = payload.source.strip() if payload.source else None
+    lead.form_name = payload.form_name.strip() if payload.form_name else None
     if payload.created_at is not None:
         lead.crm_created_at = _to_utc(payload.created_at)
     lead.consent = bool(payload.consent)
@@ -62,6 +63,7 @@ def _safe_event_payload(lead: LeadPayload, *, extra: dict | None = None) -> dict
         "country": lead.country,
         "programme": lead.programme,
         "source": lead.source,
+        "form_name": lead.form_name,
         "consent": lead.consent,
     }
     if extra:
