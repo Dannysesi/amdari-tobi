@@ -1,0 +1,295 @@
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.models import Call, Event, Lead, Payment
+from app.schemas import IntakeResponse, LeadCreatedEvent, LeadPayload, PaymentConfirmedEvent
+from app.security import mask_phone
+from app.services.eligibility import can_call, get_or_create_settings
+from app.services.scheduling import parse_phone
+
+DUPLICATE_RESULT = "Received again. Ignored, already handled"
+
+
+def _upsert_lead(db: Session, payload: LeadPayload) -> Lead:
+    parsed = parse_phone(payload.phone, payload.country)
+    lead = db.query(Lead).filter(Lead.external_id == payload.external_id).first()
+    if lead is None:
+        lead = Lead(external_id=payload.external_id, first_name=payload.first_name.strip())
+        db.add(lead)
+
+    lead.first_name = payload.first_name.strip()
+    lead.last_name = payload.last_name.strip() if payload.last_name else None
+    lead.phone_e164 = parsed.e164
+    lead.email = payload.email.strip() if payload.email else None
+    lead.country = parsed.country
+    lead.region = parsed.region
+    lead.timezones = parsed.timezones
+    lead.programme = payload.programme.strip() if payload.programme else None
+    lead.source = payload.source.strip() if payload.source else None
+    lead.consent = bool(payload.consent)
+    lead.consent_wording = payload.consent_wording
+    lead.consent_at = payload.consent_at
+    lead.consent_source = payload.consent_source
+    db.flush()
+    return lead
+
+
+def _safe_event_payload(lead: LeadPayload, *, extra: dict | None = None) -> dict:
+    data: dict = {
+        "external_id": lead.external_id,
+        "masked_phone": mask_phone(lead.phone),
+        "country": lead.country,
+        "programme": lead.programme,
+        "source": lead.source,
+        "consent": lead.consent,
+    }
+    if extra:
+        data.update(extra)
+    return data
+
+
+def _log_duplicate_event(
+    db: Session,
+    *,
+    direction: str,
+    name: str,
+    person: str,
+) -> None:
+    db.add(
+        Event(
+            direction=direction,
+            name=name,
+            external_event_id=None,
+            person=person,
+            result=DUPLICATE_RESULT,
+            is_problem=False,
+        )
+    )
+    db.commit()
+
+
+def _create_call_with_dedupe(
+    db: Session,
+    *,
+    lead: Lead,
+    call_type: str,
+    dedupe_key: str,
+    payment_id: uuid.UUID | None,
+    direction: str,
+    event_name: str,
+    external_event_id: str,
+    safe_payload: dict,
+    now: datetime,
+) -> IntakeResponse:
+    settings_row = get_or_create_settings(db)
+    person = f"{lead.first_name} {lead.last_name or ''}".strip()
+
+    candidate = Call(
+        lead_id=lead.id,
+        payment_id=payment_id,
+        type=call_type,
+        attempt=1,
+        dedupe_key=dedupe_key,
+        status="queued",
+        scheduled_at=now,
+    )
+    eligibility = can_call(db, candidate, lead, settings_row, now)
+    if eligibility.decision == "blocked":
+        candidate.status = "blocked"
+        candidate.block_reason = eligibility.reason
+        candidate.summary = eligibility.reason
+        result_text = f"Not called. {eligibility.reason}"
+        is_problem = True
+    elif eligibility.decision == "wait":
+        candidate.status = "queued"
+        candidate.scheduled_at = eligibility.wait_until or now
+        result_text = (
+            "Saved until calls resume"
+            if settings_row.paused
+            else "Accepted (waiting for calling hours)"
+        )
+        is_problem = False
+    else:
+        result_text = "Accepted"
+        is_problem = False
+
+    try:
+        with db.begin_nested():
+            db.add(
+                Event(
+                    direction=direction,
+                    name=event_name,
+                    external_event_id=external_event_id,
+                    person=person,
+                    payload=safe_payload,
+                    result=result_text,
+                    is_problem=is_problem,
+                )
+            )
+            db.add(candidate)
+            db.flush()
+    except IntegrityError:
+        db.rollback()
+        _log_duplicate_event(db, direction=direction, name=event_name, person=person)
+        existing = db.query(Call).filter(Call.dedupe_key == dedupe_key).first()
+        return IntakeResponse(
+            call_id=existing.id if existing else None,
+            status="ignored",
+            deduplicated=True,
+            reason=DUPLICATE_RESULT,
+        )
+
+    db.commit()
+    return IntakeResponse(
+        call_id=candidate.id,
+        status=candidate.status,
+        deduplicated=False,
+        reason=candidate.block_reason,
+    )
+
+
+def ingest_lead_created(
+    db: Session,
+    event: LeadCreatedEvent,
+    *,
+    now: datetime | None = None,
+) -> IntakeResponse:
+    current = now.astimezone(UTC) if now and now.tzinfo else (now or datetime.now(UTC))
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+
+    person = f"{event.lead.first_name} {event.lead.last_name or ''}".strip()
+    if (
+        db.query(Event.id)
+        .filter(Event.external_event_id == event.event_id)
+        .first()
+        is not None
+    ):
+        _log_duplicate_event(db, direction="CRM → Calls", name="lead.created", person=person)
+        return IntakeResponse(status="ignored", deduplicated=True, reason=DUPLICATE_RESULT)
+
+    lead = _upsert_lead(db, event.lead)
+    dedupe_key = (
+        f"first:{lead.phone_e164}:1"
+        if lead.phone_e164
+        else f"first:invalid:{lead.external_id}:1"
+    )
+    return _create_call_with_dedupe(
+        db,
+        lead=lead,
+        call_type="first_call",
+        dedupe_key=dedupe_key,
+        payment_id=None,
+        direction="CRM → Calls",
+        event_name="lead.created",
+        external_event_id=event.event_id,
+        safe_payload=_safe_event_payload(event.lead),
+        now=current,
+    )
+
+
+def ingest_payment_confirmed(
+    db: Session,
+    event: PaymentConfirmedEvent,
+    *,
+    now: datetime | None = None,
+) -> IntakeResponse:
+    current = now.astimezone(UTC) if now and now.tzinfo else (now or datetime.now(UTC))
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+
+    person = f"{event.lead.first_name} {event.lead.last_name or ''}".strip()
+    if (
+        db.query(Event.id)
+        .filter(Event.external_event_id == event.event_id)
+        .first()
+        is not None
+    ):
+        _log_duplicate_event(
+            db, direction="Payments → Calls", name="payment.confirmed", person=person
+        )
+        return IntakeResponse(status="ignored", deduplicated=True, reason=DUPLICATE_RESULT)
+
+    lead = _upsert_lead(db, event.lead)
+    payment_status = event.payment.status.strip().lower()
+    if payment_status != "successful":
+        db.add(
+            Event(
+                direction="Payments → Calls",
+                name="payment.confirmed",
+                external_event_id=event.event_id,
+                person=person,
+                payload=_safe_event_payload(
+                    event.lead,
+                    extra={"payment_id": event.payment.payment_id, "status": payment_status},
+                ),
+                result=f"Ignored payment status: {payment_status}",
+                is_problem=False,
+            )
+        )
+        db.commit()
+        return IntakeResponse(
+            status="ignored",
+            deduplicated=False,
+            reason=f"Payment status is {payment_status}",
+        )
+
+    payment = db.query(Payment).filter(Payment.payment_id == event.payment.payment_id).first()
+    if payment is None:
+        payment = Payment(
+            payment_id=event.payment.payment_id,
+            lead_id=lead.id,
+            programme=lead.programme,
+            amount_minor=event.payment.amount_minor,
+            currency=event.payment.currency.upper(),
+            status=payment_status,
+            paid_at=event.payment.paid_at,
+        )
+        db.add(payment)
+        db.flush()
+
+    # Payment arrival cancels queued first calls and callbacks for that phone number.
+    if lead.phone_e164:
+        same_phone_lead_ids = [
+            row[0] for row in db.query(Lead.id).filter(Lead.phone_e164 == lead.phone_e164).all()
+        ]
+        if same_phone_lead_ids:
+            db.query(Call).filter(
+                Call.lead_id.in_(same_phone_lead_ids),
+                Call.status == "queued",
+                Call.type.in_(("first_call", "callback")),
+            ).update(
+                {"status": "cancelled", "summary": "Cancelled: payment confirmed"},
+                synchronize_session=False,
+            )
+    else:
+        db.query(Call).filter(
+            Call.lead_id == lead.id,
+            Call.status == "queued",
+            Call.type.in_(("first_call", "callback")),
+        ).update(
+            {"status": "cancelled", "summary": "Cancelled: payment confirmed"},
+            synchronize_session=False,
+        )
+
+    dedupe_key = f"onboarding:{payment.payment_id}:1"
+    return _create_call_with_dedupe(
+        db,
+        lead=lead,
+        call_type="onboarding",
+        dedupe_key=dedupe_key,
+        payment_id=payment.id,
+        direction="Payments → Calls",
+        event_name="payment.confirmed",
+        external_event_id=event.event_id,
+        safe_payload=_safe_event_payload(
+            event.lead,
+            extra={"payment_id": payment.payment_id, "status": payment_status},
+        ),
+        now=current,
+    )
