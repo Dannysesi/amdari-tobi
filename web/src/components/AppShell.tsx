@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useRef, useState } from "react";
+import { BrowserTestDialog } from "@/components/BrowserTestDialog";
 import { OUTCOME_OPTIONS } from "@/lib/format";
 import type { CallMode } from "@/lib/types";
 
@@ -40,6 +41,7 @@ export function AppShell({
   const leadDlgRef = useRef<HTMLDialogElement>(null);
   const [toast, setToast] = useState("");
   const [busy, setBusy] = useState(false);
+  const [browserTestOpen, setBrowserTestOpen] = useState(false);
 
   // New demo lead modal fields (simulate mode only)
   const [leadName, setLeadName] = useState("Ada Marsh");
@@ -122,20 +124,6 @@ export function AppShell({
     }
   }
 
-  async function triggerBrowserTest() {
-    setBusy(true);
-    try {
-      const res = await fetch("/api/browser-test", { method: "POST" });
-      const data = (await res.json().catch(() => ({}))) as { detail?: string };
-      if (!res.ok) throw new Error(data.detail || "Browser test unavailable");
-      showToast("Browser test ready");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Browser test unavailable");
-    } finally {
-      setBusy(false);
-    }
-  }
-
   const modeSubtitle =
     callMode === "simulate"
       ? "Simulate mode. No real calls are placed."
@@ -178,7 +166,7 @@ export function AppShell({
             <button
               className="btn sm"
               disabled={busy}
-              onClick={() => void triggerBrowserTest()}
+              onClick={() => setBrowserTestOpen(true)}
             >
               Test in browser
             </button>
@@ -287,6 +275,14 @@ export function AppShell({
             </button>
           </div>
         </dialog>
+      )}
+
+      {isAdmin && (callMode === "simulate" || callMode === "test") && (
+        <BrowserTestDialog
+          open={browserTestOpen}
+          defaultName={userEmail.split("@")[0]}
+          onClose={() => setBrowserTestOpen(false)}
+        />
       )}
 
       <div className={`toast${toast ? " on" : ""}`} role="status" aria-live="polite">
