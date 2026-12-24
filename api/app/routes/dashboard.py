@@ -713,8 +713,24 @@ def demo_repeat(db: Session = Depends(get_db)) -> dict[str, object]:
             first_name=(last.person or "Ada").split(" ")[0],
             phone="+442079460123",
             country="GB",
+            created_at=datetime.now(UTC),
             consent=True,
         ),
     )
     res = ingest_lead_created(db, evt)
     return res.model_dump(mode="json")
+
+
+@router.post("/demo/calls/{call_id}/call-now", dependencies=[Depends(_require_simulate_mode)])
+def demo_call_now(call_id: uuid.UUID, db: Session = Depends(get_db)) -> dict[str, object]:
+    call = db.get(Call, call_id)
+    if call is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Call not found")
+    if call.status != "queued":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Call is in status {call.status}",
+        )
+    call.scheduled_at = datetime.now(UTC)
+    db.commit()
+    return {"ok": True}
