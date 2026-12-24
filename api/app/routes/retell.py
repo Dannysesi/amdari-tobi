@@ -17,18 +17,21 @@ router = APIRouter(prefix="/v1/webhooks", tags=["webhooks"])
 
 
 def _verify_retell_signature(raw_body: bytes, signature: str | None, api_key: str) -> bool:
-    """Verify Retell webhook signature.
-
-    Phase 3 replaces this fallback check with `retell.Retell.verify(...)` against
-    the webhook-badged Retell API key after confirming the latest `retell-sdk` docs.
-    """
-    import hashlib
-    import hmac
-
+    """Verify X-Retell-Signature against the raw request body using the official Retell SDK."""
     if not api_key or not signature:
         return False
-    expected = hmac.new(api_key.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature.strip().lower())
+    try:
+        from retell import Retell
+
+        return bool(
+            Retell(api_key=api_key).verify(
+                raw_body.decode("utf-8"),
+                api_key=api_key,
+                signature=signature.strip(),
+            )
+        )
+    except Exception:
+        return False
 
 
 def _parse_ts_ms(value: object) -> datetime | None:

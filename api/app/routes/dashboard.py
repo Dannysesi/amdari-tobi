@@ -25,7 +25,12 @@ from app.schemas import (
 from app.security import verify_internal_api_key
 from app.services.eligibility import get_or_create_settings
 from app.services.intake import ingest_lead_created, ingest_payment_confirmed
-from app.services.outcomes import cancel_queued_for_lead, next_step_for_call
+from app.services.outcomes import (
+    build_dynamic_variables,
+    cancel_queued_for_lead,
+    next_step_for_call,
+)
+from app.voice.retell import RetellVoiceProvider
 
 PAGE_SIZE = 50
 
@@ -597,11 +602,112 @@ def _require_browser_test_mode() -> None:
 
 
 @router.post("/browser-test", dependencies=[Depends(_require_browser_test_mode)])
-def browser_test_seam() -> dict[str, object]:
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Retell browser test calls are implemented in Phase 3A",
+async def browser_test(
+    request: Request,
+    user_email: str = Depends(require_internal_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    app_settings = get_settings()
+    if not app_settings.retell_api_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="RETELL_API_KEY is not configured",
+        )
+
+    body = await request.json() if await request.body() else {}
+    agent_kind = str(body.get("agent") or "admissions").strip().lower()
+    agent_id = (
+        app_settings.retell_onboarding_agent_id
+        if agent_kind == "onboarding"
+        else app_settings.retell_admissions_agent_id
+    ).strip()
+    if not agent_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Retell agent ID is not configured yet. "
+                "Run api/scripts/setup_retell.py first."
+            ),
+        )
+
+    first_name = str(body.get("first_name") or user_email.split("@")[0].title()).strip()
+    programme = str(body.get("programme") or "Data Analytics").strip()
+    form_name = str(body.get("form_name") or "Clarity Session").strip()
+    now = datetime.now(UTC)
+
+    ext_id = f"browser-test:{user_email}"
+    lead = db.query(Lead).filter(Lead.external_id == ext_id).first()
+    if lead is None:
+        lead = Lead(
+            external_id=ext_id,
+            first_name=first_name,
+            country="GB",
+            region="EU",
+            timezones=["Europe/London"],
+            programme=programme,
+            source="Browser Test",
+            form_name=form_name,
+            crm_created_at=now,
+            consent=True,
+        )
+        db.add(lead)
+    else:
+        lead.first_name = first_name
+        lead.programme = programme
+        lead.form_name = form_name
+        lead.crm_created_at = now
+    db.flush()
+
+    call = Call(
+        lead_id=lead.id,
+        type="browser_test",
+        attempt=1,
+        dedupe_key=f"browser:{uuid.uuid4()}",
+        status="dialing",
+        scheduled_at=now,
+        claimed_at=now,
     )
+    db.add(call)
+    db.flush()
+
+    settings_row = get_or_create_settings(db)
+    dyn_vars = build_dynamic_variables(lead, call, settings_row, now)
+    dyn_vars["call_type"] = "onboarding" if agent_kind == "onboarding" else "first_call"
+
+    provider = RetellVoiceProvider(api_key=app_settings.retell_api_key)
+    try:
+        web_call = provider.create_web_call(
+            agent_id=agent_id,
+            metadata={"call_id": str(call.id)},
+            dynamic_variables=dyn_vars,
+        )
+    except Exception as exc:
+        call.status = "failed"
+        call.summary = f"Failed to start browser test: {exc}"
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+    call.provider_call_id = web_call.provider_call_id
+    db.add(
+        Event(
+            direction="Calls",
+            name="browser_test.started",
+            person=user_email,
+            result=f"Started {agent_kind} browser test",
+            is_problem=False,
+        )
+    )
+    db.commit()
+    return {
+        "call_id": str(call.id),
+        "provider_call_id": web_call.provider_call_id,
+        "access_token": web_call.access_token,
+        "transport": web_call.transport,
+        "ice_servers": web_call.ice_servers,
+    }
 
 
 def _require_simulate_mode() -> None:

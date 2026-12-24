@@ -55,7 +55,14 @@ def _crm_lead_payload(
 
 
 def _retell_sign(raw: bytes, secret: str) -> str:
-    return hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    """Sign a Retell webhook payload using the official Retell SDK format (v=<ts>,d=<hex>)."""
+    ts_ms = int(time.time() * 1000)
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        raw + str(ts_ms).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"v={ts_ms},d={digest}"
 
 
 def test_crm_signature_matches_contract_test_vector() -> None:
@@ -979,6 +986,8 @@ def test_dynamic_variables_and_phone_masking(db_session: Session) -> None:
         region="EU",
         timezones=["Europe/London"],
         programme="Data Analytics",
+        form_name="Clarity Session",
+        crm_created_at=open_now - timedelta(minutes=12),
         consent=True,
         consent_wording="Secret wording",
     )
@@ -1000,11 +1009,32 @@ def test_dynamic_variables_and_phone_masking(db_session: Session) -> None:
         "opening_line",
         "local_time_now",
         "call_type",
+        "form_name",
+        "form_time",
+        "programme_info",
+        "upcoming_sessions",
     }
     assert all(isinstance(v, str) for v in dyn.values())
     assert "Ada" in dyn["opening_line"]
+    assert dyn["form_name"] == "Clarity Session"
+    assert dyn["form_time"] == "12 minutes ago"
+    # Knowledge files only have TODOs right now, so Tobi receives empty strings (never TODO text)
+    assert "TODO" not in dyn["programme_info"]
+    assert "TODO" not in dyn["upcoming_sessions"]
     assert "secret@example.com" not in str(dyn)
+    assert "Secret wording" not in str(dyn)
     assert mask_phone("+447700900123") == "+44******0123"
+
+
+def test_form_name_persists_from_crm_webhook(client: TestClient, db_session: Session) -> None:
+    secret = get_settings().crm_inbound_secret
+    body = json_bytes(
+        _crm_lead_payload("evt-fn", "row-fn", "+442079460199", form_name="Free Career Call")
+    )
+    r = client.post("/v1/webhooks/crm", content=body, headers=signed_headers(secret, body))
+    assert r.status_code == 202
+    lead = db_session.query(Lead).filter_by(external_id="row-fn").one()
+    assert lead.form_name == "Free Career Call"
 
 
 def test_config_validation_for_modes() -> None:
