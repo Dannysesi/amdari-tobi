@@ -6,7 +6,5 @@ __pycache__/
 .ruff_cache/
 .venv/
 api/.venv/
-web/node_modules/
-web/.next/
 .DS_Store
 *.log

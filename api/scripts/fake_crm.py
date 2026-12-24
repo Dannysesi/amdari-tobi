@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Minimal CRM simulator for local development against Amdari AI Call System.
+"""Minimal CRM simulator for local development against Amdari AI Call System (amdari-tobi).
 
 Usage:
-  Send a signed lead.created webhook:
+  Send a signed lead.created webhook using the CRM contract:
     python scripts/fake_crm.py send \
       --url http://localhost:8000/v1/webhooks/crm \
       --secret "$CRM_INBOUND_SECRET" \
-      --external-id 8841 \
+      --lead-id L-8841 \
       --first-name Ada \
       --phone +442079460123 \
       --country GB \
-      --programme "Data Analytics"
+      --path "Data Analytics" \
+      --form-name "Job Lab"
 
-  Run a signed call.completed receiver:
+  Run a signed call.completed and retry-dispatch receiver:
     python scripts/fake_crm.py receive \
-      --port 9001 \
+      --port 3001 \
       --secret "$CRM_OUTBOUND_SECRET"
 """
 from __future__ import annotations
@@ -43,22 +44,27 @@ def cmd_send(args: argparse.Namespace) -> int:
     now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     payload = {
         "event": "lead.created",
-        "event_id": args.event_id or f"lead-{args.external_id}-created",
+        "event_id": args.event_id or f"{args.lead_id}:first",
         "occurred_at": now_iso,
         "lead": {
-            "external_id": args.external_id,
-            "first_name": args.first_name,
-            "last_name": args.last_name,
-            "phone": args.phone,
+            "leadId": args.lead_id,
+            "firstName": args.first_name,
+            "lastName": args.last_name,
             "email": args.email,
+            "phone": args.phone,
             "country": args.country.upper(),
-            "programme": args.programme,
-            "source": args.source,
-            "created_at": args.created_at or now_iso,
-            "consent": not args.no_consent,
-            "consent_wording": None if args.no_consent else "Demo consent wording",
-            "consent_at": None if args.no_consent else now_iso,
-            "consent_source": None if args.no_consent else "https://example.com/form",
+            "region": args.region.upper(),
+            "src": args.src,
+            "formName": args.form_name,
+            "path": args.path,
+            "timeline": args.timeline,
+            "submittedAt": args.submitted_at or now_iso,
+            "eligibleAt": args.eligible_at or args.submitted_at or now_iso,
+            "held": bool(args.held),
+            "noConsent": bool(args.no_consent),
+            "consentWording": "" if args.no_consent else "Demo consent wording",
+            "consentAt": None if args.no_consent else now_iso,
+            "consentSource": "" if args.no_consent else "https://example.com/form",
         },
     }
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -117,7 +123,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
 
     server = HTTPServer(("127.0.0.1", args.port), Handler)
     print(
-        f"Listening for signed call.completed webhooks on http://127.0.0.1:{args.port}",
+        f"Listening for signed AI call webhooks on http://127.0.0.1:{args.port}",
         flush=True,
     )
     try:
@@ -134,21 +140,26 @@ def main() -> int:
     p_send = sub.add_parser("send", help="Send a signed lead.created webhook")
     p_send.add_argument("--url", default="http://localhost:8000/v1/webhooks/crm")
     p_send.add_argument("--secret", required=True)
-    p_send.add_argument("--external-id", required=True)
+    p_send.add_argument("--lead-id", required=True)
     p_send.add_argument("--first-name", required=True)
-    p_send.add_argument("--last-name", default=None)
+    p_send.add_argument("--last-name", default="")
+    p_send.add_argument("--email", default="")
     p_send.add_argument("--phone", required=True)
-    p_send.add_argument("--email", default=None)
     p_send.add_argument("--country", default="GB")
-    p_send.add_argument("--programme", default="Data Analytics")
-    p_send.add_argument("--source", default="CRM")
-    p_send.add_argument("--created-at", default=None)
+    p_send.add_argument("--region", default="EU")
+    p_send.add_argument("--src", default="Job Lab")
+    p_send.add_argument("--form-name", default="Job Lab")
+    p_send.add_argument("--path", default="Data Analytics")
+    p_send.add_argument("--timeline", default="As soon as possible")
+    p_send.add_argument("--submitted-at", default=None)
+    p_send.add_argument("--eligible-at", default=None)
     p_send.add_argument("--event-id", default=None)
+    p_send.add_argument("--held", action="store_true")
     p_send.add_argument("--no-consent", action="store_true")
     p_send.set_defaults(func=cmd_send)
 
-    p_recv = sub.add_parser("receive", help="Receive and verify call.completed webhooks")
-    p_recv.add_argument("--port", type=int, default=9001)
+    p_recv = sub.add_parser("receive", help="Receive and verify AI call webhooks")
+    p_recv.add_argument("--port", type=int, default=3001)
     p_recv.add_argument("--secret", required=True)
     p_recv.set_defaults(func=cmd_receive)
 
