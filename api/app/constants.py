@@ -100,6 +100,8 @@ TERMINAL_CALL_STATUSES: Final[tuple[str, ...]] = (
     "needs_review",
 )
 
-OUTBOX_STATUSES: Final[tuple[str, ...]] = ("done", "blocked")
+CRM_SYNC_STATUSES: Final[tuple[str, ...]] = ("done", "failed", "blocked", "needs_review")
+CRM_RETRY_DELAYS_MINUTES: Final[tuple[int, ...]] = (1, 5, 30, 120, 360)
+CRM_ANALYSIS_WAIT_MINUTES: Final[int] = 10
 
 MAX_CONCURRENCY_REQUEUES: Final[int] = 3

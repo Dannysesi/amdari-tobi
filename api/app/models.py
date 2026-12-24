@@ -48,6 +48,7 @@ class Lead(Base):
     timezones: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     programme: Mapped[str | None] = mapped_column(String(160), nullable=True)
     source: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    crm_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     consent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     consent_wording: Mapped[str | None] = mapped_column(Text, nullable=True)
     consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -87,7 +88,7 @@ class Call(Base):
     __tablename__ = "calls"
     __table_args__ = (
         CheckConstraint(
-            "type IN ('first_call', 'onboarding', 'callback')",
+            "type IN ('first_call', 'onboarding', 'callback', 'browser_test')",
             name="ck_calls_type",
         ),
         CheckConstraint(
@@ -138,6 +139,12 @@ class Call(Base):
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     main_concern: Mapped[str | None] = mapped_column(Text, nullable=True)
     start_timeline: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    wants_booking_link: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    callback_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    do_not_call: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    analysis_received_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     transcript: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, nullable=True)
     recording_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -147,10 +154,15 @@ class Call(Base):
     followed_up_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     followed_up_by: Mapped[str | None] = mapped_column(String(320), nullable=True)
 
-    # Sync
+    # CRM delivery
     crm_synced_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, index=True
     )
+    crm_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    crm_next_try_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    crm_last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow

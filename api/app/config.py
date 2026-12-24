@@ -23,7 +23,10 @@ class Settings(BaseSettings):
     call_mode: CallMode = Field(default="simulate", alias="CALL_MODE")
     test_numbers: str = Field(default="", alias="TEST_NUMBERS")
 
-    apex_signing_secret: str = Field(default="", alias="APEX_SIGNING_SECRET")
+    crm_inbound_secret: str = Field(default="", alias="CRM_INBOUND_SECRET")
+    crm_outbound_secret: str = Field(default="", alias="CRM_OUTBOUND_SECRET")
+    crm_webhook_url: str = Field(default="", alias="CRM_WEBHOOK_URL")
+    lead_max_age_hours: int = Field(default=24, alias="LEAD_MAX_AGE_HOURS", ge=1)
     payments_signing_secret: str = Field(default="", alias="PAYMENTS_SIGNING_SECRET")
     internal_api_key: str = Field(default="", alias="INTERNAL_API_KEY")
 
@@ -56,12 +59,15 @@ class Settings(BaseSettings):
         missing: list[str] = []
         for attr, env_name in [
             ("database_url", "DATABASE_URL"),
-            ("apex_signing_secret", "APEX_SIGNING_SECRET"),
+            ("crm_inbound_secret", "CRM_INBOUND_SECRET"),
             ("payments_signing_secret", "PAYMENTS_SIGNING_SECRET"),
             ("internal_api_key", "INTERNAL_API_KEY"),
         ]:
             if not getattr(self, attr).strip():
                 missing.append(env_name)
+
+        if self.crm_webhook_url.strip() and not self.crm_outbound_secret.strip():
+            missing.append("CRM_OUTBOUND_SECRET")
 
         if self.call_mode == "test":
             if not self.test_number_set:
