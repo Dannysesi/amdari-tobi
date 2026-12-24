@@ -13,13 +13,14 @@ from app.schemas import (
     CrmFollowupDoneEvent,
     CrmLeadCreatedEvent,
     CrmLeadDncEvent,
-    LeadCreatedEvent,
+    CrmPaymentConfirmedEvent,
 )
 from app.security import verify_signed_request
 from app.services.intake import (
     ingest_crm_do_not_call,
     ingest_crm_followup_done,
     ingest_lead_created,
+    ingest_payment_confirmed,
 )
 
 router = APIRouter(prefix="/v1/webhooks", tags=["crm"])
@@ -61,14 +62,13 @@ async def crm_webhook(request: Request, db: Session = Depends(get_db)) -> JSONRe
     try:
         if event_type == "lead.created":
             parsed = CrmLeadCreatedEvent.model_validate(envelope)
-            res = ingest_lead_created(
-                db,
-                LeadCreatedEvent(
-                    event_id=parsed.event_id,
-                    occurred_at=parsed.occurred_at,
-                    lead=parsed.lead,
-                ),
-            )
+            res = ingest_lead_created(db, parsed)
+            code = status.HTTP_200_OK if res.deduplicated else status.HTTP_202_ACCEPTED
+            return JSONResponse(status_code=code, content=res.model_dump(mode="json"))
+
+        if event_type == "payment.confirmed":
+            parsed_pay = CrmPaymentConfirmedEvent.model_validate(envelope)
+            res = ingest_payment_confirmed(db, parsed_pay)
             code = status.HTTP_200_OK if res.deduplicated else status.HTTP_202_ACCEPTED
             return JSONResponse(status_code=code, content=res.model_dump(mode="json"))
 
@@ -81,10 +81,11 @@ async def crm_webhook(request: Request, db: Session = Depends(get_db)) -> JSONRe
             parsed_dnc = CrmLeadDncEvent.model_validate(envelope)
             code, content = ingest_crm_do_not_call(db, parsed_dnc)
             return JSONResponse(status_code=code, content=content)
-    except ValidationError as exc:
+    except (ValidationError, ValueError) as exc:
+        detail = exc.errors() if isinstance(exc, ValidationError) else str(exc)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=exc.errors(),
+            detail=detail,
         ) from exc
 
     raise HTTPException(

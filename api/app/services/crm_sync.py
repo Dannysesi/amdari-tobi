@@ -4,7 +4,6 @@ import json
 import logging
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 import httpx
 from sqlalchemy import or_
@@ -18,58 +17,17 @@ from app.constants import (
 )
 from app.models import Call, Event, Lead
 from app.security import compute_signature
-from app.services.outcomes import next_step_for_call
+from app.services.crm_convert import build_crm_call_completed
 
 logger = logging.getLogger(__name__)
 
 MAX_CRM_ATTEMPTS = len(CRM_RETRY_DELAYS_MINUTES) + 1  # initial send + 5 retries
 
 
-def _iso_utc(dt: datetime | None) -> str | None:
-    if dt is None:
-        return None
-    val = dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
-    return val.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def build_call_completed_payload(
-    call: Call,
-    lead: Lead,
-    settings: Settings,
-    *,
-    now: datetime | None = None,
-) -> dict[str, Any]:
-    occurred = now or call.ended_at or call.updated_at or datetime.now(UTC)
-    base_url = settings.dashboard_url.rstrip("/")
-    dashboard_url = f"{base_url}/calls?id={call.id}" if base_url else f"/calls?id={call.id}"
-
-    return {
-        "event": "call.completed",
-        "event_id": f"call-completed-{call.id}",
-        "occurred_at": _iso_utc(occurred),
-        "external_id": lead.external_id,
-        "call": {
-            "id": str(call.id),
-            "type": call.type,
-            "attempt": call.attempt,
-            "status": call.status,
-            "outcome": call.outcome if call.status == "done" else None,
-            "summary": call.summary,
-            "main_concern": call.main_concern,
-            "wants_booking_link": call.wants_booking_link,
-            "next_step": next_step_for_call(call),
-            "callback_at": call.callback_at,
-            "do_not_call": bool(call.do_not_call),
-            "block_reason": call.block_reason,
-            "started_at": _iso_utc(call.started_at),
-            "duration_seconds": call.duration_seconds,
-            "dashboard_url": dashboard_url,
-        },
-    }
-
-
 def _ready_for_crm(call: Call, now: datetime) -> bool:
-    if call.status == "done" and call.analysis_received_at is None:
+    if call.status != "done" or not call.outcome:
+        return False
+    if call.analysis_received_at is None:
         ref = call.ended_at or call.updated_at or call.created_at
         if ref is not None:
             ref_utc = ref.astimezone(UTC) if ref.tzinfo else ref.replace(tzinfo=UTC)
@@ -151,10 +109,10 @@ def run_crm_sync_tick(
 ) -> int:
     """Deliver pending call.completed webhooks to the CRM.
 
-    Returns the number of calls successfully delivered in this tick.
-    Never raises, so CRM problems never delay or stop phone calls.
+    Only sends calls in `done` with a real outcome. Never sends blocked, failed,
+    needs_review, or browser_test calls. Never raises.
     """
-    url = settings.crm_webhook_url.strip()
+    url = settings.crm_webhook_url
     secret = settings.crm_outbound_secret.strip()
     if not url or not secret:
         return 0
@@ -172,6 +130,7 @@ def run_crm_sync_tick(
                 .filter(
                     Call.status.in_(CRM_SYNC_STATUSES),
                     Call.type != "browser_test",
+                    Call.outcome.is_not(None),
                     Call.crm_synced_at.is_(None),
                     Call.crm_attempts < MAX_CRM_ATTEMPTS,
                     or_(Call.crm_next_try_at.is_(None), Call.crm_next_try_at <= current),
@@ -183,7 +142,7 @@ def run_crm_sync_tick(
             for call, lead in rows:
                 if not _ready_for_crm(call, current):
                     continue
-                payload = build_call_completed_payload(call, lead, settings, now=current)
+                payload = build_crm_call_completed(call, lead)
                 body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
                 person = f"{lead.first_name} {lead.last_name or ''}".strip()
                 jobs.append((call.id, person, body_bytes))
@@ -227,3 +186,27 @@ def run_crm_sync_tick(
             logger.exception("Failed to record CRM delivery state for call %s", call_id)
 
     return delivered
+
+
+def trigger_crm_retry_dispatch(
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+    http_client: httpx.Client | None = None,
+) -> bool:
+    """Ping CRM's signed /api/ai-calls/retry-dispatch once a minute. Never raises."""
+    url = settings.crm_retry_dispatch_url
+    secret = settings.crm_outbound_secret.strip()
+    if not url or not secret:
+        return False
+    current = now.astimezone(UTC) if now and now.tzinfo else (now or datetime.now(UTC))
+    ok, detail = _post_signed(
+        url,
+        secret,
+        b"{}",
+        client=http_client,
+        now_ts=current.timestamp(),
+    )
+    if not ok:
+        logger.debug("CRM retry-dispatch ping did not succeed: %s", detail)
+    return ok

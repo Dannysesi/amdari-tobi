@@ -3,7 +3,9 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -14,11 +16,11 @@ from app.models import Call, Event, Lead
 from app.schemas import (
     CallDetailOut,
     CallSummaryOut,
+    CrmLeadCreatedEvent,
+    CrmLeadObject,
+    CrmPaymentConfirmedEvent,
     DemoLeadRequest,
-    LeadCreatedEvent,
-    LeadPayload,
     PauseRequest,
-    PaymentConfirmedEvent,
     PaymentPayload,
     SettingsUpdate,
 )
@@ -266,12 +268,54 @@ def get_call_detail(call_id: uuid.UUID, db: Session = Depends(get_db)) -> CallDe
     return CallDetailOut(
         **base.model_dump(),
         transcript=call.transcript,
-        recording_url=call.recording_url,
+        has_recording=bool(call.recording_url),
         disconnection_reason=call.disconnection_reason,
         provider_call_id=call.provider_call_id,
         wants_booking_link=call.wants_booking_link,
         callback_at=call.callback_at,
         do_not_call=call.do_not_call,
+    )
+
+
+@router.get("/calls/{call_id}/recording")
+async def stream_call_recording(
+    call_id: uuid.UUID, db: Session = Depends(get_db)
+) -> StreamingResponse:
+    call = db.get(Call, call_id)
+    if call is None or not call.recording_url:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No recording available")
+
+    client = httpx.AsyncClient(timeout=30.0)
+    try:
+        upstream_req = client.build_request("GET", call.recording_url)
+        upstream_resp = await client.send(upstream_req, stream=True)
+    except Exception as exc:
+        await client.aclose()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="Recording unavailable"
+        ) from exc
+
+    if upstream_resp.status_code >= 400:
+        await upstream_resp.aclose()
+        await client.aclose()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="Recording unavailable"
+        )
+
+    content_type = upstream_resp.headers.get("content-type", "audio/mpeg")
+
+    async def _iter():
+        try:
+            async for chunk in upstream_resp.aiter_bytes():
+                yield chunk
+        finally:
+            await upstream_resp.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        _iter(),
+        media_type=content_type,
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
@@ -414,6 +458,8 @@ def get_settings_endpoint(db: Session = Depends(get_db)) -> dict[str, object]:
         "max_attempts": row.max_attempts,
         "phone_rates": row.phone_rates,
         "opening_line": row.opening_line,
+        "programme_info": row.programme_info or {},
+        "upcoming_sessions": row.upcoming_sessions or [],
     }
 
 
@@ -434,6 +480,8 @@ def update_settings_endpoint(
         "max_attempts",
         "phone_rates",
         "opening_line",
+        "programme_info",
+        "upcoming_sessions",
     ):
         val = getattr(payload, field_name)
         if val is not None:
@@ -726,21 +774,26 @@ def demo_lead(payload: DemoLeadRequest, db: Session = Depends(get_db)) -> dict[s
         if payload.region == "NA"
         else f"+44207946{int(suffix[:4], 16) % 9000 + 1000:04d}"
     )
-    evt = LeadCreatedEvent(
+    evt = CrmLeadCreatedEvent(
+        event="lead.created",
         event_id=f"demo-lead-{suffix}",
-        lead=LeadPayload(
-            external_id=f"demo-{suffix}",
-            first_name=parts[0],
-            last_name=parts[1] if len(parts) > 1 else None,
+        lead=CrmLeadObject(
+            leadId=f"demo-{suffix}",
+            firstName=parts[0],
+            lastName=parts[1] if len(parts) > 1 else None,
             phone=phone,
             country=country,
-            programme=payload.programme or "Data Analytics",
-            source=payload.source or "Organic",
-            created_at=datetime.now(UTC),
-            consent=payload.consent,
-            consent_wording="Demo consent text",
-            consent_at=datetime.now(UTC),
-            consent_source="https://demo.local/form",
+            region=payload.region,
+            path=payload.programme or "Data Analytics",
+            src=payload.source or "Organic",
+            formName=payload.source or "Organic",
+            submittedAt=datetime.now(UTC),
+            eligibleAt=datetime.now(UTC),
+            held=False,
+            noConsent=not payload.consent,
+            consentWording="Demo consent text" if payload.consent else None,
+            consentAt=datetime.now(UTC) if payload.consent else None,
+            consentSource="https://demo.local/form" if payload.consent else None,
         ),
     )
     res = ingest_lead_created(db, evt)
@@ -750,7 +803,8 @@ def demo_lead(payload: DemoLeadRequest, db: Session = Depends(get_db)) -> dict[s
 @router.post("/demo/payment", dependencies=[Depends(_require_simulate_mode)])
 def demo_payment(db: Session = Depends(get_db)) -> dict[str, object]:
     suffix = uuid.uuid4().hex[:8]
-    evt = PaymentConfirmedEvent(
+    evt = CrmPaymentConfirmedEvent(
+        event="payment.confirmed",
         event_id=f"demo-pay-{suffix}",
         payment=PaymentPayload(
             payment_id=f"pay-demo-{suffix}",
@@ -759,18 +813,23 @@ def demo_payment(db: Session = Depends(get_db)) -> dict[str, object]:
             currency="GBP",
             paid_at=datetime.now(UTC),
         ),
-        lead=LeadPayload(
-            external_id=f"demo-onb-{suffix}",
-            first_name="Clara",
-            last_name="Boyd",
+        lead=CrmLeadObject(
+            leadId=f"demo-onb-{suffix}",
+            firstName="Clara",
+            lastName="Boyd",
             phone=f"+44207946{int(suffix[:4], 16) % 9000 + 1000:04d}",
             country="GB",
-            programme="Data Analytics",
-            source="Organic",
-            consent=True,
-            consent_wording="Demo consent text",
-            consent_at=datetime.now(UTC),
-            consent_source="https://demo.local/form",
+            region="EU",
+            path="Data Analytics",
+            src="Organic",
+            formName="Organic",
+            submittedAt=datetime.now(UTC),
+            eligibleAt=datetime.now(UTC),
+            held=False,
+            noConsent=False,
+            consentWording="Demo consent text",
+            consentAt=datetime.now(UTC),
+            consentSource="https://demo.local/form",
         ),
     )
     res = ingest_payment_confirmed(db, evt)
@@ -811,16 +870,19 @@ def demo_repeat(db: Session = Depends(get_db)) -> dict[str, object]:
     )
     if last is None:
         return demo_lead(DemoLeadRequest(name="Ada Marsh", region="EU"), db=db)
-    ext_id = (last.payload or {}).get("external_id", "demo-repeat")
-    evt = LeadCreatedEvent(
+    ext_id = (last.payload or {}).get("leadId", "demo-repeat")
+    evt = CrmLeadCreatedEvent(
+        event="lead.created",
         event_id=last.external_event_id or f"demo-repeat-{ext_id}",
-        lead=LeadPayload(
-            external_id=str(ext_id),
-            first_name=(last.person or "Ada").split(" ")[0],
+        lead=CrmLeadObject(
+            leadId=str(ext_id),
+            firstName=(last.person or "Ada").split(" ")[0],
             phone="+442079460123",
             country="GB",
-            created_at=datetime.now(UTC),
-            consent=True,
+            submittedAt=datetime.now(UTC),
+            eligibleAt=datetime.now(UTC),
+            held=False,
+            noConsent=False,
         ),
     )
     res = ingest_lead_created(db, evt)

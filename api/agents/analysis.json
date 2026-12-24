@@ -28,8 +28,9 @@
     },
     {
       "name": "main_concern",
-      "type": "string",
-      "description": "Their biggest worry or objection in a few words, or empty string."
+      "type": "enum",
+      "choices": ["price", "time", "info", "visa", ""],
+      "description": "Primary concern category: price (cost/fees/affordability), time (hours/shifts/schedule), info (needs more programme detail), visa (sponsorship/visa), or empty string if none."
     },
     {
       "name": "start_timeline",

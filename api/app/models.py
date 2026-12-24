@@ -50,6 +50,8 @@ class Lead(Base):
     source: Mapped[str | None] = mapped_column(String(160), nullable=True)
     form_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
     crm_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    eligible_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    held: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     consent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     consent_wording: Mapped[str | None] = mapped_column(Text, nullable=True)
     consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -225,6 +227,12 @@ class SettingsRow(Base):
     )
     opening_line: Mapped[str] = mapped_column(
         Text, nullable=False, default=DEFAULT_OPENING_LINE
+    )
+    programme_info: Mapped[dict[str, str]] = mapped_column(
+        JSONB, nullable=False, default=dict
+    )
+    upcoming_sessions: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list
     )
     consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     worker_heartbeat_at: Mapped[datetime | None] = mapped_column(

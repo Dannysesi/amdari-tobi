@@ -107,6 +107,34 @@ def load_upcoming_sessions() -> str:
     return _strip_todo_lines("\n".join(body))
 
 
+def _future_sessions_text(
+    sessions: list[dict[str, Any]] | None, now_utc: datetime
+) -> str:
+    """Format upcoming sessions strictly in the future. Past sessions are never sent."""
+    if not sessions:
+        return ""
+    now = now_utc.astimezone(UTC) if now_utc.tzinfo else now_utc.replace(tzinfo=UTC)
+    items: list[str] = []
+    for entry in sessions:
+        if not isinstance(entry, dict):
+            continue
+        raw_start = str(entry.get("start_at") or "").strip()
+        if not raw_start:
+            continue
+        try:
+            dt = datetime.fromisoformat(raw_start.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        if dt <= now:
+            continue
+        title = str(entry.get("title") or "Clarity session").strip()
+        label = str(entry.get("label") or dt.strftime("%a %d %b at %H:%M UTC")).strip()
+        items.append(f"{title}: {label}")
+    return "; ".join(items)
+
+
 def build_dynamic_variables(
     lead: Lead,
     call: Call,
@@ -120,6 +148,21 @@ def build_dynamic_variables(
     submitted_at = lead.crm_created_at or lead.created_at
     opening_line = settings_row.opening_line.replace("{name}", first_name)
     local_time_now = format_local_time(now_utc, list(lead.timezones or []))
+
+    # Prefer Setup-configured programme_info & upcoming_sessions; fall back to non-TODO knowledge.
+    prog_info = ""
+    if settings_row.programme_info:
+        for key, val in settings_row.programme_info.items():
+            if key.strip().lower() == programme.lower() and str(val).strip():
+                prog_info = str(val).strip()
+                break
+    if not prog_info:
+        prog_info = load_programme_info(programme)
+
+    sessions_text = _future_sessions_text(settings_row.upcoming_sessions, now_utc)
+    if not sessions_text:
+        sessions_text = load_upcoming_sessions()
+
     return {
         "first_name": first_name,
         "programme": programme,
@@ -128,8 +171,8 @@ def build_dynamic_variables(
         "call_type": call.type,
         "form_name": form_name,
         "form_time": format_form_time(submitted_at, now_utc),
-        "programme_info": load_programme_info(programme),
-        "upcoming_sessions": load_upcoming_sessions(),
+        "programme_info": prog_info,
+        "upcoming_sessions": sessions_text,
     }
 
 
@@ -170,15 +213,18 @@ def _send_alert_webhook(*, first_name: str, outcome: str, call_id: str) -> None:
     if not app_settings.alert_webhook_url:
         return
     link = (
-        f"{app_settings.dashboard_url.rstrip('/')}/calls?id={call_id}"
-        if app_settings.dashboard_url
-        else f"/calls?id={call_id}"
+        f"{app_settings.crm_url.rstrip('/')}"
+        if app_settings.crm_url
+        else ""
     )
     payload = {
-        "text": f"Amdari call needs attention: {first_name} — {outcome} ({link})",
+        "text": (
+            f"Amdari call needs attention: {first_name} — {outcome}"
+            + (f" ({link})" if link else "")
+        ),
         "first_name": first_name,
         "outcome": outcome,
-        "dashboard_url": link,
+        "crm_url": link,
     }
     try:
         with httpx.Client(timeout=5.0) as client:

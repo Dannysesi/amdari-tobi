@@ -9,11 +9,11 @@ from sqlalchemy.orm import Session
 from app.models import Call, Event, Lead, Payment
 from app.schemas import (
     CrmFollowupDoneEvent,
+    CrmLeadCreatedEvent,
     CrmLeadDncEvent,
+    CrmLeadObject,
+    CrmPaymentConfirmedEvent,
     IntakeResponse,
-    LeadCreatedEvent,
-    LeadPayload,
-    PaymentConfirmedEvent,
 )
 from app.security import mask_phone
 from app.services.eligibility import can_call, get_or_create_settings
@@ -29,42 +29,52 @@ def _to_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
-def _upsert_lead(db: Session, payload: LeadPayload) -> Lead:
+def _upsert_lead(db: Session, payload: CrmLeadObject) -> Lead:
     parsed = parse_phone(payload.phone, payload.country)
-    lead = db.query(Lead).filter(Lead.external_id == payload.external_id).first()
+    lead = db.query(Lead).filter(Lead.external_id == payload.leadId).first()
     if lead is None:
-        lead = Lead(external_id=payload.external_id, first_name=payload.first_name.strip())
+        lead = Lead(external_id=payload.leadId, first_name=payload.firstName.strip())
         db.add(lead)
 
-    lead.first_name = payload.first_name.strip()
-    lead.last_name = payload.last_name.strip() if payload.last_name else None
+    region = parsed.region
+    if not parsed.country and payload.region:
+        raw_reg = payload.region.strip().upper()
+        if raw_reg in {"EU", "NA", "OTHER"}:
+            region = raw_reg
+
+    lead.first_name = payload.firstName.strip()
+    lead.last_name = payload.lastName.strip() if payload.lastName else None
     lead.phone_e164 = parsed.e164
     lead.email = payload.email.strip() if payload.email else None
     lead.country = parsed.country
-    lead.region = parsed.region
+    lead.region = region
     lead.timezones = parsed.timezones
-    lead.programme = payload.programme.strip() if payload.programme else None
-    lead.source = payload.source.strip() if payload.source else None
-    lead.form_name = payload.form_name.strip() if payload.form_name else None
-    if payload.created_at is not None:
-        lead.crm_created_at = _to_utc(payload.created_at)
-    lead.consent = bool(payload.consent)
-    lead.consent_wording = payload.consent_wording
-    lead.consent_at = _to_utc(payload.consent_at)
-    lead.consent_source = payload.consent_source
+    lead.programme = payload.path.strip() if payload.path else None
+    lead.source = payload.src.strip() if payload.src else None
+    lead.form_name = (payload.formName or payload.src or "enquiry").strip()
+    lead.crm_created_at = _to_utc(payload.submittedAt or payload.eligibleAt)
+    lead.eligible_at = _to_utc(payload.eligibleAt or payload.submittedAt)
+    lead.held = bool(payload.held)
+    # Strict rule: call ONLY when noConsent is explicitly false. Missing/empty/true => False.
+    lead.consent = payload.noConsent is False
+    lead.consent_wording = payload.consentWording
+    lead.consent_at = _to_utc(payload.consentAt)
+    lead.consent_source = payload.consentSource
     db.flush()
     return lead
 
 
-def _safe_event_payload(lead: LeadPayload, *, extra: dict | None = None) -> dict:
+def _safe_event_payload(lead: CrmLeadObject, *, extra: dict | None = None) -> dict:
     data: dict = {
-        "external_id": lead.external_id,
+        "leadId": lead.leadId,
         "masked_phone": mask_phone(lead.phone),
         "country": lead.country,
-        "programme": lead.programme,
-        "source": lead.source,
-        "form_name": lead.form_name,
-        "consent": lead.consent,
+        "region": lead.region,
+        "path": lead.path,
+        "src": lead.src,
+        "formName": lead.formName,
+        "held": lead.held,
+        "consent": lead.noConsent is False,
     }
     if extra:
         data.update(extra)
@@ -174,13 +184,13 @@ def _create_call_with_dedupe(
 
 def ingest_lead_created(
     db: Session,
-    event: LeadCreatedEvent,
+    event: CrmLeadCreatedEvent,
     *,
     now: datetime | None = None,
 ) -> IntakeResponse:
     current = _to_utc(now) or datetime.now(UTC)
 
-    person = f"{event.lead.first_name} {event.lead.last_name or ''}".strip()
+    person = f"{event.lead.firstName} {event.lead.lastName or ''}".strip()
     if (
         db.query(Event.id)
         .filter(Event.external_event_id == event.event_id)
@@ -226,9 +236,10 @@ def ingest_crm_followup_done(
         _log_duplicate_event(db, direction="CRM → Calls", name="followup.done", person=None)
         return 200, {"status": "ignored", "deduplicated": True, "reason": DUPLICATE_RESULT}
 
-    lead = db.query(Lead).filter(Lead.external_id == event.external_id).first()
+    lead_ext_id = event.resolved_lead_id
+    lead = db.query(Lead).filter(Lead.external_id == lead_ext_id).first()
     if lead is None:
-        return 404, {"detail": f"Unknown lead external_id: {event.external_id}"}
+        return 404, {"detail": f"Unknown leadId: {lead_ext_id}"}
 
     person = f"{lead.first_name} {lead.last_name or ''}".strip()
     advisor = (event.advisor or "crm").strip()
@@ -251,7 +262,7 @@ def ingest_crm_followup_done(
             name="followup.done",
             external_event_id=event.event_id,
             person=person,
-            payload={"external_id": event.external_id, "advisor": advisor},
+            payload={"leadId": lead_ext_id, "advisor": advisor},
             result="Advisor followed up",
             is_problem=False,
         )
@@ -276,9 +287,10 @@ def ingest_crm_do_not_call(
         _log_duplicate_event(db, direction="CRM → Calls", name="lead.do_not_call", person=None)
         return 200, {"status": "ignored", "deduplicated": True, "reason": DUPLICATE_RESULT}
 
-    lead = db.query(Lead).filter(Lead.external_id == event.external_id).first()
+    lead_ext_id = event.resolved_lead_id
+    lead = db.query(Lead).filter(Lead.external_id == lead_ext_id).first()
     if lead is None:
-        return 404, {"detail": f"Unknown lead external_id: {event.external_id}"}
+        return 404, {"detail": f"Unknown leadId: {lead_ext_id}"}
 
     person = f"{lead.first_name} {lead.last_name or ''}".strip()
     if lead.phone_e164:
@@ -295,7 +307,7 @@ def ingest_crm_do_not_call(
             name="lead.do_not_call",
             external_event_id=event.event_id,
             person=person,
-            payload={"external_id": event.external_id},
+            payload={"leadId": lead_ext_id},
             result="Added to do not call list",
             is_problem=False,
         )
@@ -306,13 +318,13 @@ def ingest_crm_do_not_call(
 
 def ingest_payment_confirmed(
     db: Session,
-    event: PaymentConfirmedEvent,
+    event: CrmPaymentConfirmedEvent,
     *,
     now: datetime | None = None,
 ) -> IntakeResponse:
     current = _to_utc(now) or datetime.now(UTC)
 
-    person = f"{event.lead.first_name} {event.lead.last_name or ''}".strip()
+    person = f"{event.lead.firstName} {event.lead.lastName or ''}".strip()
     if (
         db.query(Event.id)
         .filter(Event.external_event_id == event.event_id)
@@ -320,7 +332,7 @@ def ingest_payment_confirmed(
         is not None
     ):
         _log_duplicate_event(
-            db, direction="Payments → Calls", name="payment.confirmed", person=person
+            db, direction="CRM → Calls", name="payment.confirmed", person=person
         )
         return IntakeResponse(status="ignored", deduplicated=True, reason=DUPLICATE_RESULT)
 
@@ -329,7 +341,7 @@ def ingest_payment_confirmed(
     if payment_status != "successful":
         db.add(
             Event(
-                direction="Payments → Calls",
+                direction="CRM → Calls",
                 name="payment.confirmed",
                 external_event_id=event.event_id,
                 person=person,
@@ -393,7 +405,7 @@ def ingest_payment_confirmed(
         call_type="onboarding",
         dedupe_key=dedupe_key,
         payment_id=payment.id,
-        direction="Payments → Calls",
+        direction="CRM → Calls",
         event_name="payment.confirmed",
         external_event_id=event.event_id,
         safe_payload=_safe_event_payload(

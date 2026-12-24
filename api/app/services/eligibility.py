@@ -109,6 +109,10 @@ def can_call(
     if not lead.phone_e164:
         return EligibilityResult.blocked("Invalid phone number")
 
+    # 2b. Held leads (e.g. 1 Week Free Internship) are never called until released
+    if lead.held:
+        return EligibilityResult.blocked("Lead is held")
+
     # 3. Suppression list
     if is_suppressed(db, lead.phone_e164):
         return EligibilityResult.blocked("On the do not call list")
@@ -130,24 +134,26 @@ def can_call(
         return EligibilityResult.blocked("Country not switched on")
 
     # 6. Old lead guard (first call only, test & live modes).
-    # Compare crm_created_at against when the event was received (call.created_at),
-    # so time spent waiting in our own queue does not age the lead out.
+    # Measure from eligible_at (when the lead became eligible to call) so held leads
+    # released later are not falsely blocked as "Old lead". Time spent waiting in our
+    # own queue does not count.
+    age_anchor = lead.eligible_at or lead.crm_created_at
     if (
         call.type == "first_call"
         and active_mode in {"test", "live"}
-        and lead.crm_created_at is not None
+        and age_anchor is not None
     ):
-        crm_created = (
-            lead.crm_created_at.astimezone(UTC)
-            if lead.crm_created_at.tzinfo
-            else lead.crm_created_at.replace(tzinfo=UTC)
+        anchor_utc = (
+            age_anchor.astimezone(UTC)
+            if age_anchor.tzinfo
+            else age_anchor.replace(tzinfo=UTC)
         )
         received_at = call.created_at or now
         if received_at.tzinfo is None:
             received_at = received_at.replace(tzinfo=UTC)
         else:
             received_at = received_at.astimezone(UTC)
-        if (received_at - crm_created) > timedelta(hours=max_age_hours):
+        if (received_at - anchor_utc) > timedelta(hours=max_age_hours):
             return EligibilityResult.blocked("Old lead")
 
     # 7. System paused

@@ -7,55 +7,25 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
-class LeadPayload(BaseModel):
-    external_id: str = Field(min_length=1, max_length=128)
-    first_name: str = Field(min_length=1, max_length=128)
-    last_name: str | None = Field(default=None, max_length=128)
-    phone: str = Field(min_length=1, max_length=64)
+class CrmLeadObject(BaseModel):
+    leadId: str = Field(min_length=1, max_length=128)
+    firstName: str = Field(min_length=1, max_length=128)
+    lastName: str | None = Field(default=None, max_length=128)
     email: str | None = Field(default=None, max_length=320)
+    phone: str = Field(min_length=1, max_length=64)
     country: str | None = Field(default=None, max_length=8)
-    programme: str | None = Field(default=None, max_length=160)
-    source: str | None = Field(default=None, max_length=160)
-    form_name: str | None = Field(default=None, max_length=160)
-    created_at: datetime | None = None
-    consent: bool = False
-    consent_wording: str | None = None
-    consent_at: datetime | None = None
-    consent_source: str | None = None
-
-
-class CrmLeadPayload(LeadPayload):
-    country: str = Field(min_length=2, max_length=8)
-    programme: str = Field(min_length=1, max_length=160)
-    created_at: datetime
-
-
-class CrmLeadCreatedEvent(BaseModel):
-    event: Literal["lead.created"]
-    event_id: str = Field(min_length=1, max_length=256)
-    occurred_at: datetime | None = None
-    lead: CrmLeadPayload
-
-
-class CrmFollowupDoneEvent(BaseModel):
-    event: Literal["followup.done"]
-    event_id: str = Field(min_length=1, max_length=256)
-    occurred_at: datetime | None = None
-    external_id: str = Field(min_length=1, max_length=128)
-    advisor: str | None = Field(default=None, max_length=320)
-
-
-class CrmLeadDncEvent(BaseModel):
-    event: Literal["lead.do_not_call"]
-    event_id: str = Field(min_length=1, max_length=256)
-    occurred_at: datetime | None = None
-    external_id: str = Field(min_length=1, max_length=128)
-
-
-class LeadCreatedEvent(BaseModel):
-    event_id: str = Field(min_length=1, max_length=256)
-    occurred_at: datetime | None = None
-    lead: LeadPayload
+    region: str | None = Field(default=None, max_length=16)
+    src: str | None = Field(default=None, max_length=160)
+    formName: str | None = Field(default=None, max_length=160)
+    path: str | None = Field(default=None, max_length=160)
+    timeline: str | None = Field(default=None, max_length=160)
+    submittedAt: datetime | None = None
+    eligibleAt: datetime | None = None
+    held: bool = False
+    noConsent: bool | None = None
+    consentWording: str | None = None
+    consentAt: datetime | None = None
+    consentSource: str | None = None
 
 
 class PaymentPayload(BaseModel):
@@ -66,11 +36,50 @@ class PaymentPayload(BaseModel):
     paid_at: datetime | None = None
 
 
-class PaymentConfirmedEvent(BaseModel):
+class CrmLeadCreatedEvent(BaseModel):
+    event: Literal["lead.created"]
     event_id: str = Field(min_length=1, max_length=256)
     occurred_at: datetime | None = None
+    lead: CrmLeadObject
+
+
+class CrmPaymentConfirmedEvent(BaseModel):
+    event: Literal["payment.confirmed"]
+    event_id: str = Field(min_length=1, max_length=256)
+    occurred_at: datetime | None = None
+    lead: CrmLeadObject
     payment: PaymentPayload
-    lead: LeadPayload
+
+
+class CrmFollowupDoneEvent(BaseModel):
+    event: Literal["followup.done"]
+    event_id: str = Field(min_length=1, max_length=256)
+    occurred_at: datetime | None = None
+    leadId: str | None = Field(default=None, max_length=128)
+    external_id: str | None = Field(default=None, max_length=128)
+    advisor: str | None = Field(default=None, max_length=320)
+
+    @property
+    def resolved_lead_id(self) -> str:
+        val = (self.leadId or self.external_id or "").strip()
+        if not val:
+            raise ValueError("leadId is required")
+        return val
+
+
+class CrmLeadDncEvent(BaseModel):
+    event: Literal["lead.do_not_call"]
+    event_id: str = Field(min_length=1, max_length=256)
+    occurred_at: datetime | None = None
+    leadId: str | None = Field(default=None, max_length=128)
+    external_id: str | None = Field(default=None, max_length=128)
+
+    @property
+    def resolved_lead_id(self) -> str:
+        val = (self.leadId or self.external_id or "").strip()
+        if not val:
+            raise ValueError("leadId is required")
+        return val
 
 
 class IntakeResponse(BaseModel):
@@ -90,6 +99,8 @@ class SettingsUpdate(BaseModel):
     max_attempts: int | None = Field(default=None, ge=1, le=5)
     phone_rates: dict[str, float] | None = None
     opening_line: str | None = None
+    programme_info: dict[str, str] | None = None
+    upcoming_sessions: list[dict[str, str]] | None = None
 
     @field_validator("opening_line")
     @classmethod
@@ -181,7 +192,7 @@ class CallSummaryOut(BaseModel):
 
 class CallDetailOut(CallSummaryOut):
     transcript: list[dict[str, Any]] | None
-    recording_url: str | None
+    has_recording: bool
     disconnection_reason: str | None
     provider_call_id: str | None
     wants_booking_link: bool | None

@@ -25,9 +25,8 @@ class Settings(BaseSettings):
 
     crm_inbound_secret: str = Field(default="", alias="CRM_INBOUND_SECRET")
     crm_outbound_secret: str = Field(default="", alias="CRM_OUTBOUND_SECRET")
-    crm_webhook_url: str = Field(default="", alias="CRM_WEBHOOK_URL")
+    crm_url: str = Field(default="", alias="CRM_URL")
     lead_max_age_hours: int = Field(default=24, alias="LEAD_MAX_AGE_HOURS", ge=1)
-    payments_signing_secret: str = Field(default="", alias="PAYMENTS_SIGNING_SECRET")
     internal_api_key: str = Field(default="", alias="INTERNAL_API_KEY")
 
     retell_api_key: str = Field(default="", alias="RETELL_API_KEY")
@@ -37,7 +36,6 @@ class Settings(BaseSettings):
     cloudtalk_forward_number: str = Field(default="", alias="CLOUDTALK_FORWARD_NUMBER")
 
     public_api_url: str = Field(default="", alias="PUBLIC_API_URL")
-    dashboard_url: str = Field(default="", alias="DASHBOARD_URL")
     alert_webhook_url: str = Field(default="", alias="ALERT_WEBHOOK_URL")
     retention_days: int = Field(default=180, alias="RETENTION_DAYS", ge=1)
     worker_poll_seconds: float = Field(default=3.0, alias="WORKER_POLL_SECONDS", gt=0)
@@ -50,6 +48,16 @@ class Settings(BaseSettings):
         return value
 
     @property
+    def crm_webhook_url(self) -> str:
+        base = self.crm_url.strip().rstrip("/")
+        return f"{base}/api/webhooks/ai-calls" if base else ""
+
+    @property
+    def crm_retry_dispatch_url(self) -> str:
+        base = self.crm_url.strip().rstrip("/")
+        return f"{base}/api/ai-calls/retry-dispatch" if base else ""
+
+    @property
     def test_number_set(self) -> set[str]:
         if not self.test_numbers.strip():
             return set()
@@ -60,13 +68,12 @@ class Settings(BaseSettings):
         for attr, env_name in [
             ("database_url", "DATABASE_URL"),
             ("crm_inbound_secret", "CRM_INBOUND_SECRET"),
-            ("payments_signing_secret", "PAYMENTS_SIGNING_SECRET"),
             ("internal_api_key", "INTERNAL_API_KEY"),
         ]:
             if not getattr(self, attr).strip():
                 missing.append(env_name)
 
-        if self.crm_webhook_url.strip() and not self.crm_outbound_secret.strip():
+        if self.crm_url.strip() and not self.crm_outbound_secret.strip():
             missing.append("CRM_OUTBOUND_SECRET")
 
         if self.call_mode == "test":
@@ -89,7 +96,6 @@ class Settings(BaseSettings):
                 ("retell_onboarding_agent_id", "RETELL_ONBOARDING_AGENT_ID"),
                 ("cloudtalk_forward_number", "CLOUDTALK_FORWARD_NUMBER"),
                 ("public_api_url", "PUBLIC_API_URL"),
-                ("dashboard_url", "DASHBOARD_URL"),
             ]:
                 if not getattr(self, attr).strip():
                     missing.append(env_name)

@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse
 
 from app.config import get_settings
-from app.routes import crm, dashboard, events, retell
+from app.routes import crm, dashboard, retell
 from app.security import redact_phones_in_text
 
 
@@ -48,7 +48,6 @@ def create_app() -> FastAPI:
     def healthz() -> str:
         return "ok"
 
-    app.include_router(events.router)
     app.include_router(crm.router)
     app.include_router(retell.router)
     app.include_router(dashboard.router)
