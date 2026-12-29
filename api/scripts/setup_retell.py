@@ -13,6 +13,7 @@ Prints agent IDs for .env without printing any API keys.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -41,6 +42,7 @@ ONBOARDING_CALL_SCREENING: dict[str, str] = {
     "call_purpose": "calling for {{first_name}} about their programme",
 }
 INBOUND_BEGIN_MESSAGE = "Hello, this is Amdari's AI assistant. I'll put you through to the team."
+ADMISSIONS_KB_NAME = "Amdari Programmes KB"
 
 DEFAULT_VOICE_ID = "11labs-Amy"
 DEFAULT_LLM_MODEL = "gpt-4.1-mini"
@@ -107,6 +109,84 @@ def _find_agent_by_name(client: Retell, name: str) -> Any | None:
     return None
 
 
+def _strip_empty_todo_sections(markdown_text: str) -> str:
+    sections: list[str] = []
+    current_heading: str | None = None
+    current_body: list[str] = []
+
+    def _flush() -> None:
+        body = "\n".join(current_body).strip()
+        if current_heading is None:
+            if body:
+                sections.append(body)
+        elif body:
+            sections.append(f"{current_heading}\n\n{body}")
+
+    for line in markdown_text.splitlines():
+        if line.startswith("## "):
+            _flush()
+            current_heading = line
+            current_body = []
+            continue
+        if "todo:" in line.lower():
+            continue
+        current_body.append(line)
+    _flush()
+    return "\n\n".join(sections).strip()
+
+
+def _build_admissions_kb_text() -> str:
+    parts: list[str] = []
+    for name in ("programmes.md", "clarity.md"):
+        path = KNOWLEDGE_DIR / name
+        if not path.exists():
+            continue
+        cleaned = _strip_empty_todo_sections(path.read_text(encoding="utf-8"))
+        if cleaned:
+            parts.append(cleaned)
+    return "\n\n---\n\n".join(parts)
+
+
+def _upsert_admissions_knowledge_base(client: Retell) -> str | None:
+    kb_text = _build_admissions_kb_text()
+    if not kb_text:
+        return None
+    digest = hashlib.sha256(kb_text.encode("utf-8")).hexdigest()[:8]
+    source_title = f"{ADMISSIONS_KB_NAME} ({digest})"
+
+    existing_kb = None
+    for kb in client.knowledge_base.list():
+        if getattr(kb, "knowledge_base_name", None) == ADMISSIONS_KB_NAME:
+            existing_kb = kb
+            break
+
+    if existing_kb is None:
+        created = client.knowledge_base.create(
+            knowledge_base_name=ADMISSIONS_KB_NAME,
+            knowledge_base_texts=[{"title": source_title, "text": kb_text}],
+        )
+        return str(created.knowledge_base_id)
+
+    kb_id = str(existing_kb.knowledge_base_id)
+    sources = list(getattr(existing_kb, "knowledge_base_sources", None) or [])
+    if any(getattr(s, "title", None) == source_title for s in sources):
+        return kb_id
+
+    old_source_ids = [
+        getattr(src, "source_id", None)
+        for src in sources
+        if getattr(src, "source_id", None)
+    ]
+    # Add the new source BEFORE deleting old ones (Retell forbids deleting the last source).
+    client.knowledge_base.add_sources(
+        kb_id,
+        knowledge_base_texts=[{"title": source_title, "text": kb_text}],
+    )
+    for src_id in old_source_ids:
+        client.knowledge_base.delete_source(src_id, knowledge_base_id=kb_id)
+    return kb_id
+
+
 def _upsert_llm(
     client: Retell,
     existing_llm_id: str | None,
@@ -114,6 +194,7 @@ def _upsert_llm(
     general_prompt: str,
     begin_message: str,
     general_tools: list[dict[str, Any]],
+    knowledge_base_ids: list[str] | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "model_config": {
@@ -124,6 +205,8 @@ def _upsert_llm(
         "begin_message": begin_message,
         "general_tools": general_tools,
     }
+    if knowledge_base_ids is not None:
+        payload["knowledge_base_ids"] = knowledge_base_ids
     if existing_llm_id:
         client.llm.update(existing_llm_id, **payload)
         return existing_llm_id
@@ -143,6 +226,7 @@ def _upsert_agent(
     analysis_fields: list[dict[str, Any]],
     general_tools: list[dict[str, Any]],
     call_screening_option: dict[str, str] | None = None,
+    knowledge_base_ids: list[str] | None = None,
 ) -> str:
     prompt_text = prompt_path.read_text(encoding="utf-8")
     existing_agent = None
@@ -166,6 +250,7 @@ def _upsert_agent(
         general_prompt=prompt_text,
         begin_message=begin_message,
         general_tools=general_tools,
+        knowledge_base_ids=knowledge_base_ids,
     )
 
     agent_kwargs: dict[str, Any] = {
@@ -218,6 +303,7 @@ def main() -> int:
     forward_number = os.environ.get("CLOUDTALK_FORWARD_NUMBER", "").strip() or None
 
     client = Retell(api_key=api_key)
+    admissions_kb_id = _upsert_admissions_knowledge_base(client)
 
     admissions_id = _upsert_agent(
         client,
@@ -230,6 +316,7 @@ def main() -> int:
         analysis_fields=analysis.get("admissions", []),
         general_tools=_default_tools(),
         call_screening_option=ADMISSIONS_CALL_SCREENING,
+        knowledge_base_ids=[admissions_kb_id] if admissions_kb_id else None,
     )
 
     onboarding_id = _upsert_agent(
@@ -259,6 +346,8 @@ def main() -> int:
 
     print("Retell agents synced successfully.")
     print(f"Webhook URL: {webhook_url}")
+    if admissions_kb_id:
+        print(f"Admissions KB ID: {admissions_kb_id}")
     print(f"RETELL_ADMISSIONS_AGENT_ID={admissions_id}")
     print(f"RETELL_ONBOARDING_AGENT_ID={onboarding_id}")
     print(f"RETELL_INBOUND_AGENT_ID={inbound_id}")

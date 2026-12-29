@@ -80,25 +80,87 @@ def _strip_todo_lines(text: str) -> str:
     return " ".join(lines).strip()
 
 
+_PROGRAMME_ALIASES: dict[str, str] = {
+    # Cybersecurity, Risk & Governance
+    "soti-ce": "security operations & threat intelligence consulting experience (soti-ce)",
+    "security operations": (
+        "security operations & threat intelligence consulting experience (soti-ce)"
+    ),
+    "threat intelligence": (
+        "security operations & threat intelligence consulting experience (soti-ce)"
+    ),
+    "soc": "security operations & threat intelligence consulting experience (soti-ce)",
+    "itara-ce": "it audit, risk & assurance consulting experience (itara-ce)",
+    "it audit": "it audit, risk & assurance consulting experience (itara-ce)",
+    "it risk": "it audit, risk & assurance consulting experience (itara-ce)",
+    "it assurance": "it audit, risk & assurance consulting experience (itara-ce)",
+    "grc-aig-ce": "grc & ai governance consulting experience (grc-aig-ce)",
+    "grc": "grc & ai governance consulting experience (grc-aig-ce)",
+    "ai governance": "grc & ai governance consulting experience (grc-aig-ce)",
+    # Data & AI
+    "data science": "applied data science & applied ai consulting experience",
+    "applied data science": "applied data science & applied ai consulting experience",
+    "applied ai": "applied data science & applied ai consulting experience",
+    "applied data science & applied ai": "applied data science & applied ai consulting experience",
+    "machine learning": "applied data science & applied ai consulting experience",
+    "analytics engineering": "analytics engineering consulting experience",
+    "data engineering": "analytics engineering consulting experience",
+    "aida-ce": "ai-powered data analytics consulting experience (aida-ce)",
+    "data analytics": "ai-powered data analytics consulting experience (aida-ce)",
+    "ai-powered data analytics": "ai-powered data analytics consulting experience (aida-ce)",
+    "business intelligence": "ai-powered data analytics consulting experience (aida-ce)",
+    # Programme, Project & Business Transformation
+    "project management": "agile project & delivery management consulting experience",
+    "agile project management": "agile project & delivery management consulting experience",
+    "agile project & delivery management": (
+        "agile project & delivery management consulting experience"
+    ),
+    "business analysis": "business analysis & digital transformation consulting experience",
+    "digital transformation": "business analysis & digital transformation consulting experience",
+    "business analysis & digital transformation": (
+        "business analysis & digital transformation consulting experience"
+    ),
+    "construction": "construction project management consulting experience",
+    "construction project management": "construction project management consulting experience",
+}
+
+
 def load_programme_info(programme: str | None) -> str:
     """Read approved programme details for the given programme, omitting TODO placeholders."""
     path = _KNOWLEDGE_DIR / "programmes.md"
     if not path.exists() or not programme:
         return ""
     target = programme.strip().lower()
-    sections: dict[str, list[str]] = {}
+    if target == "cybersecurity":
+        return (
+            "Amdari offers three distinct 16-week Cybersecurity, Risk & Governance programmes: "
+            "SOTI-CE (Security Operations & Threat Intelligence), "
+            "ITARA-CE (IT Audit, Risk & Assurance), and "
+            "GRC-AIG-CE (GRC & AI Governance). Ask which area matches their background."
+        )
+
+    sections: dict[str, tuple[str, list[str]]] = {}
     current_heading = ""
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.startswith("## "):
-            current_heading = line[3:].strip().lower()
-            sections[current_heading] = []
+            display_heading = line[3:].strip()
+            current_heading = display_heading.lower()
+            sections[current_heading] = (display_heading, [])
         elif current_heading and not line.startswith("# "):
-            sections[current_heading].append(line)
+            sections[current_heading][1].append(line)
 
-    body = sections.get(target)
-    if not body:
+    heading_key = _PROGRAMME_ALIASES.get(target, target)
+    match = sections.get(heading_key)
+    if not match:
+        for key, val in sections.items():
+            if target in key:
+                match = val
+                break
+    if not match:
         return ""
-    return _strip_todo_lines("\n".join(body))
+    display_heading, lines = match
+    body_text = _strip_todo_lines("\n".join(lines))
+    return f"{display_heading}. {body_text}" if body_text else ""
 
 
 def load_upcoming_sessions() -> str:

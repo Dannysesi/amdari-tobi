@@ -933,3 +933,33 @@ def test_retention_cleanup_preserves_outcomes_and_recent_data(db_session: Sessio
     assert old_event.payload is None
     assert old_event.result == "Queued"
     assert recent_event.payload == {"raw": "recent"}
+
+
+def test_load_programme_info_matches_aliases_and_disambiguates() -> None:
+    from app.services.outcomes import load_programme_info
+
+    da = load_programme_info("Data Analytics")
+    assert "AIDA-CE" in da or "AI-Powered Data Analytics" in da
+    assert "16 weeks" in da
+
+    ds = load_programme_info("Data Science")
+    assert "machine learning" in ds.lower()
+    assert "16 weeks" in ds
+    assert "AIDA-CE" not in ds
+
+    soti = load_programme_info("SOTI-CE")
+    assert "SOC" in soti and "16 weeks" in soti
+
+    itara = load_programme_info("IT Audit")
+    assert "internal controls" in itara.lower()
+
+    grc = load_programme_info("GRC")
+    assert "AI governance" in grc
+
+    cyber = load_programme_info("Cybersecurity")
+    assert "SOTI-CE" in cyber and "ITARA-CE" in cyber and "GRC-AIG-CE" in cyber
+
+    assert load_programme_info("Construction Project Management") != ""
+    assert load_programme_info("Analytics Engineering") != ""
+    assert load_programme_info("Project Management") != ""
+    assert load_programme_info("Business Analysis") != ""
