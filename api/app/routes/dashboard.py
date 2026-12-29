@@ -396,7 +396,7 @@ def list_queue(db: Session = Depends(get_db)) -> dict[str, object]:
     blocked = (
         db.query(Call, Lead)
         .join(Lead, Lead.id == Call.lead_id)
-        .filter(Call.status == "blocked")
+        .filter(Call.status.in_(("blocked", "failed")))
         .order_by(Call.created_at.desc())
         .limit(50)
         .all()

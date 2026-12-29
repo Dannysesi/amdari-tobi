@@ -30,8 +30,8 @@ KNOWLEDGE_DIR = API_DIR / "knowledge"
 
 ADMISSIONS_BEGIN_MESSAGE = "Hi, is that {{first_name}}?"
 ADMISSIONS_CALL_SCREENING: dict[str, str] = {
-    "agent_identity": "Tobi, Amdari's AI assistant",
-    "call_purpose": "calling for {{first_name}} about the form they just filled in",
+    "agent_identity": "Tobi, Amdari's AI Career Advisor",
+    "call_purpose": "calling for {{first_name}} about a recent enquiry",
 }
 ONBOARDING_BEGIN_MESSAGE = (
     "Hi, this is Amdari's AI assistant and this call is recorded. "
