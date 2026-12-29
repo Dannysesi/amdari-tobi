@@ -53,10 +53,9 @@ FOLLOWUP_PRIORITY_ORDER: Final[list[str]] = [
     "Wrong number",
 ]
 
-DEFAULT_PHONE_RATES: Final[dict[str, float]] = {
-    "GB": 0.0305,
-    "NG": 0.2349,
-}
+# Retell-managed phone numbers already include telephony in Retell's combined_cost.
+# Leave empty so carrier costs are not double-counted.
+DEFAULT_PHONE_RATES: Final[dict[str, float]] = {}
 
 NO_ANSWER_REASONS: Final[frozenset[str]] = frozenset(
     {

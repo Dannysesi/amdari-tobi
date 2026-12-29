@@ -8,8 +8,8 @@ Plain-English guide for operating the backend (`amdari-tobi`) alongside the Amda
 - Press **Resume calls** once the issue is resolved.
 
 ## What automatic pauses mean
-- **`no_valid_payment`, `credit_exhausted`, `budget_reached`, `telephony_provider_permission_denied`:** Billing or Twilio/Retell permissions blocked calling. Top up credit or fix permissions in Retell/Twilio before resuming.
-- **3 consecutive telephony failures (`dial_failed`, `sip_routing_error`, `telephony_provider_unavailable`, `network_blocked`, `marked_as_spam`, `error_*`):** Likely a Twilio SIP trunk or routing outage. Check Twilio status and recent events in the **Webhooks** tab before resuming.
+- **`no_valid_payment`, `credit_exhausted`, `budget_reached`, `telephony_provider_permission_denied`:** Billing or Retell permissions blocked calling. Top up credit or fix permissions in Retell before resuming.
+- **3 consecutive telephony failures (`dial_failed`, `sip_routing_error`, `telephony_provider_unavailable`, `network_blocked`, `marked_as_spam`, `error_*`):** Likely a Retell telephony or routing outage. Check Retell status and recent events in the **Webhooks** tab before resuming.
 
 ## How to add a test number (`CALL_MODE=test`)
 1. Add the E.164 number (e.g. `+447911123456`) to `TEST_NUMBERS` (comma-separated).

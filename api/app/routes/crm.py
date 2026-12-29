@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
@@ -24,6 +25,7 @@ from app.services.intake import (
 )
 
 router = APIRouter(prefix="/v1/webhooks", tags=["crm"])
+logger = logging.getLogger(__name__)
 
 
 async def _verify_crm_signature(request: Request) -> bytes:
@@ -82,7 +84,16 @@ async def crm_webhook(request: Request, db: Session = Depends(get_db)) -> JSONRe
             code, content = ingest_crm_do_not_call(db, parsed_dnc)
             return JSONResponse(status_code=code, content=content)
     except (ValidationError, ValueError) as exc:
-        detail = exc.errors() if isinstance(exc, ValidationError) else str(exc)
+        if isinstance(exc, ValidationError):
+            detail = exc.errors()
+            err_fields = [
+                f"{'.'.join(str(p) for p in err.get('loc', ()))}:{err.get('type')}"
+                for err in detail
+            ]
+            logger.warning("Rejected CRM webhook %s (422): %s", event_type, err_fields)
+        else:
+            detail = str(exc)
+            logger.warning("Rejected CRM webhook %s (422): %s", event_type, detail)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=detail,

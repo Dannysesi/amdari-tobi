@@ -847,3 +847,89 @@ def test_clean_form_name_and_machine_only_no_answer(db_session: Session) -> None
     )
     assert call2.status == "done"
     assert call2.outcome == "No answer"
+
+
+def test_retention_cleanup_preserves_outcomes_and_recent_data(db_session: Session) -> None:
+    from app.models import Event
+    from app.services.retention import run_retention_cleanup
+
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    old_time = now - timedelta(days=51)
+    recent_time = now - timedelta(days=10)
+
+    lead = Lead(
+        external_id="L-RET-1",
+        first_name="Ret",
+        phone_e164="+442079460888",
+        country="GB",
+        region="EU",
+        timezones=["Europe/London"],
+        consent=True,
+    )
+    db_session.add(lead)
+    db_session.flush()
+
+    old_call = Call(
+        lead_id=lead.id,
+        type="first_call",
+        attempt=1,
+        dedupe_key="first:+442079460888:1",
+        status="done",
+        outcome="Interested",
+        summary="Kept summary",
+        transcript=[{"speaker": "agent", "text": "old transcript"}],
+        recording_url="https://example.com/old.wav",
+        scheduled_at=old_time,
+        ended_at=old_time,
+        created_at=old_time,
+    )
+    recent_call = Call(
+        lead_id=lead.id,
+        type="callback",
+        attempt=1,
+        dedupe_key="callback:ret:1",
+        status="done",
+        outcome="Highly interested",
+        summary="Recent summary",
+        transcript=[{"speaker": "agent", "text": "recent transcript"}],
+        recording_url="https://example.com/recent.wav",
+        scheduled_at=recent_time,
+        ended_at=recent_time,
+        created_at=recent_time,
+    )
+    old_event = Event(
+        direction="CRM → Calls",
+        name="lead.created",
+        person="Ret",
+        payload={"raw": "old"},
+        result="Queued",
+        created_at=old_time,
+    )
+    recent_event = Event(
+        direction="CRM → Calls",
+        name="lead.created",
+        person="Ret",
+        payload={"raw": "recent"},
+        result="Queued",
+        created_at=recent_time,
+    )
+    db_session.add_all([old_call, recent_call, old_event, recent_event])
+    db_session.commit()
+
+    stats = run_retention_cleanup(db_session, retention_days=50, now=now)
+    assert stats == {"calls_cleared": 1, "events_cleared": 1}
+
+    db_session.refresh(old_call)
+    db_session.refresh(recent_call)
+    db_session.refresh(old_event)
+    db_session.refresh(recent_event)
+
+    assert old_call.transcript is None
+    assert old_call.recording_url is None
+    assert old_call.outcome == "Interested"
+    assert old_call.summary == "Kept summary"
+    assert recent_call.transcript is not None
+    assert recent_call.recording_url == "https://example.com/recent.wav"
+    assert old_event.payload is None
+    assert old_event.result == "Queued"
+    assert recent_event.payload == {"raw": "recent"}

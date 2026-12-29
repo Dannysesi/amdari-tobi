@@ -19,7 +19,7 @@ This file tracks missing Amdari facts and differences found between `BUILD_PROMP
 
 - [ ] Approved consent wording for UK (and separately US/Canada before enabling them)
 - [ ] Confirmation that lead form saves exact `consent_wording`, `consent_at`, and `consent_source`
-- [ ] Approved privacy policy update naming AI calls, recording, Retell, and Twilio
+- [ ] Approved privacy policy update naming AI calls, recording, and Retell
 - [ ] Approved programme descriptions, durations (pages disagree on 4 vs 6 months), target audience, inclusions, and start dates (`api/knowledge/programmes.md`)
 - [ ] Approved Clarity session schedule and timezone (`api/knowledge/clarity.md`)
 - [ ] Approved onboarding steps: WhatsApp group, Activation Summit, onboarding session (`api/knowledge/onboarding.md`)

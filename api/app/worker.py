@@ -14,6 +14,7 @@ from app.models import Call, Event, Lead, SettingsRow
 from app.services.crm_sync import run_crm_sync_tick, trigger_crm_retry_dispatch
 from app.services.eligibility import can_call, get_or_create_settings
 from app.services.outcomes import apply_call_result, build_dynamic_variables
+from app.services.retention import run_retention_cleanup
 from app.voice.base import (
     VoiceClientError,
     VoiceProvider,
@@ -366,13 +367,19 @@ def run_forever() -> None:
 
     logger.info("Worker started in CALL_MODE=%s", settings.call_mode)
     last_cleanup = 0.0
+    last_retention = 0.0
     while _running:
         now_mono = time.monotonic()
         should_cleanup = (now_mono - last_cleanup) >= 60.0
+        should_retention = last_retention == 0.0 or (now_mono - last_retention) >= 86400.0
         try:
             run_worker_tick(session_factory, provider, settings, run_cleanup=should_cleanup)
             if should_cleanup:
                 last_cleanup = now_mono
+            if should_retention:
+                with session_factory() as db:
+                    run_retention_cleanup(db, retention_days=settings.retention_days)
+                last_retention = now_mono
         except Exception:
             logger.exception("Worker tick failed")
         time.sleep(settings.worker_poll_seconds)

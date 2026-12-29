@@ -37,7 +37,7 @@ class Settings(BaseSettings):
 
     public_api_url: str = Field(default="", alias="PUBLIC_API_URL")
     alert_webhook_url: str = Field(default="", alias="ALERT_WEBHOOK_URL")
-    retention_days: int = Field(default=180, alias="RETENTION_DAYS", ge=1)
+    retention_days: int = Field(default=50, alias="RETENTION_DAYS", ge=1)
     worker_poll_seconds: float = Field(default=3.0, alias="WORKER_POLL_SECONDS", gt=0)
 
     @field_validator("call_mode", mode="before")

@@ -6,7 +6,7 @@ Backend-only outbound AI calling service (FastAPI, PostgreSQL, worker loop, Rete
 
 ```
 Zapier --> Amdari CRM --signed POST /v1/webhooks/crm--> FastAPI --> Postgres
-           Amdari CRM <--signed POST /api/webhooks/ai-calls-- Worker --> Retell --> Twilio --> phone
+           Amdari CRM <--signed POST /api/webhooks/ai-calls-- Worker --> Retell --> phone
            Browser    --> Amdari CRM /api/ai-calls/* --X-Internal-Api-Key--> FastAPI
 ```
 
