@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, time
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class CrmLeadObject(BaseModel):
@@ -89,6 +91,125 @@ class IntakeResponse(BaseModel):
     reason: str | None = None
 
 
+_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+_VALID_WEEKDAYS = {
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+}
+
+
+class SessionRecurrence(BaseModel):
+    frequency: Literal["daily", "weekly"]
+    days: list[str] | None = None
+    time: str | None = None
+    times: list[str] | None = None
+    timezone: str = "Europe/London"
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: str) -> str:
+        tz = value.strip()
+        try:
+            ZoneInfo(tz)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"Unknown timezone: {tz}") from exc
+        return tz
+
+    @field_validator("days")
+    @classmethod
+    def _validate_days(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        normalized: list[str] = []
+        for day in value:
+            cleaned = day.strip().lower()
+            if cleaned not in _VALID_WEEKDAYS:
+                raise ValueError(f"Invalid weekday: {day}")
+            if cleaned not in normalized:
+                normalized.append(cleaned)
+        return normalized
+
+    @field_validator("time")
+    @classmethod
+    def _validate_time(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not _HHMM_RE.match(cleaned):
+            raise ValueError(f"Time must be HH:MM (24-hour): {value}")
+        return cleaned
+
+    @field_validator("times")
+    @classmethod
+    def _validate_times(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned_list: list[str] = []
+        for entry in value:
+            cleaned = entry.strip()
+            if not _HHMM_RE.match(cleaned):
+                raise ValueError(f"Time must be HH:MM (24-hour): {entry}")
+            if cleaned not in cleaned_list:
+                cleaned_list.append(cleaned)
+        return cleaned_list
+
+    @model_validator(mode="after")
+    def _validate_shape(self) -> SessionRecurrence:
+        if not self.time and not self.times:
+            raise ValueError("Recurrence requires 'time' or 'times'")
+        if self.frequency == "weekly" and not self.days:
+            raise ValueError("Weekly recurrence requires 'days'")
+        return self
+
+
+class UpcomingSessionItem(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    start_at: str | None = None
+    recurrence: SessionRecurrence | None = None
+    label: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _strip_title(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Session title cannot be empty")
+        return cleaned
+
+    @field_validator("start_at")
+    @classmethod
+    def _validate_start_at(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        try:
+            datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"start_at must be a valid ISO datetime: {value}") from exc
+        return cleaned
+
+    @field_validator("label")
+    @classmethod
+    def _strip_label(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _require_one_schedule(self) -> UpcomingSessionItem:
+        has_start = bool(self.start_at)
+        has_rec = self.recurrence is not None
+        if has_start == has_rec:
+            raise ValueError("Each session must have either 'start_at' or 'recurrence'")
+        return self
+
+
 class SettingsUpdate(BaseModel):
     max_lines: int | None = Field(default=None, ge=1, le=20)
     eu_start: time | None = None
@@ -100,7 +221,7 @@ class SettingsUpdate(BaseModel):
     phone_rates: dict[str, float] | None = None
     opening_line: str | None = None
     programme_info: dict[str, str] | None = None
-    upcoming_sessions: list[dict[str, str]] | None = None
+    upcoming_sessions: list[UpcomingSessionItem] | None = None
 
     @field_validator("opening_line")
     @classmethod

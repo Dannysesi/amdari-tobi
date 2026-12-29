@@ -14,7 +14,12 @@
         "No answer",
         "Wrong number"
       ],
-      "description": "Exact call outcome. Highly interested: wants to start soon and agreed to the Clarity session. Interested: positive but wants to start later or has a concern. Needs more information: asked a question the AI could not answer. Undecided: still exploring or unclear. Asked for a person: requested a human advisor. Callback requested: busy and gave a time to call back. Not interested: declined or asked not to be called again. No answer: did not reach a person. Wrong number: someone else's number."
+      "description": "Exact call outcome. Highly interested: wants to start soon and agreed to the Clarity session. Interested: positive but wants to start later or has a concern. Needs more information: asked a question the AI could not answer. Undecided: still exploring or unclear. Asked for a person: requested a human advisor. Callback requested: busy and gave a time to call back. Not interested: declined or asked not to be called again. No answer: did not reach a real person, including voicemail, call screener, automated message, or hold music even if the agent ended the call. Wrong number: someone else's number."
+    },
+    {
+      "name": "reached_person",
+      "type": "boolean",
+      "description": "True only if a real human answered and spoke. False if only voicemail, a call screener, an automated message, hold music, or silence answered (even if the agent ended the call)."
     },
     {
       "name": "right_person",
@@ -63,7 +68,12 @@
         "No answer",
         "Wrong number"
       ],
-      "description": "Exact onboarding outcome. Onboarding explained: payment confirmed and intern knows next steps with nothing missing. Needs help: something is missing or they asked for billing/refund/programme help. No answer: did not reach a person. Wrong number: someone else's number."
+      "description": "Exact onboarding outcome. Onboarding explained: payment confirmed and intern knows next steps with nothing missing. Needs help: something is missing or they asked for billing/refund/programme help. No answer: did not reach a real person, including voicemail, call screener, automated message, or hold music even if the agent ended the call. Wrong number: someone else's number."
+    },
+    {
+      "name": "reached_person",
+      "type": "boolean",
+      "description": "True only if a real human answered and spoke. False if only voicemail, a call screener, an automated message, hold music, or silence answered (even if the agent ended the call)."
     },
     {
       "name": "right_person",

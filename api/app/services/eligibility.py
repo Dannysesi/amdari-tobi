@@ -76,7 +76,7 @@ def can_call(
       1. Mode is test and number is not in TEST_NUMBERS -> blocked
       2. Invalid phone number -> blocked
       3. On suppression list -> blocked ("On the do not call list")
-      4. Missing consent (or metadata in live mode) -> blocked ("Did not agree to be called")
+      4. Missing consent -> blocked ("Did not agree to be called")
       5. In live mode, country not in enabled_countries -> blocked ("Country not switched on")
       6. First call only, in test and live modes: crm_created_at > LEAD_MAX_AGE_HOURS before
          the event was received -> blocked ("Old lead")
@@ -119,12 +119,6 @@ def can_call(
 
     # 4. Consent
     if not lead.consent:
-        return EligibilityResult.blocked("Did not agree to be called")
-    if active_mode == "live" and (
-        not (lead.consent_wording and lead.consent_wording.strip())
-        or lead.consent_at is None
-        or not (lead.consent_source and lead.consent_source.strip())
-    ):
         return EligibilityResult.blocked("Did not agree to be called")
 
     # 5. Country switch in live mode

@@ -104,13 +104,15 @@ def test_can_call_all_blocked_and_wait_reasons(db_session: Session) -> None:
     assert res.decision == "blocked"
     assert res.reason == "Did not agree to be called"
 
-    # 4b. Live mode requires consent wording, timestamp, and source
+    # 4b. Live mode checks consent boolean only (metadata optional for now)
     lead_missing_meta = _make_lead(
         db_session,
         external_id="t5",
         phone_e164="+447700900125",
         consent=True,
         consent_wording=None,
+        consent_at=None,
+        consent_source=None,
     )
     res = can_call(
         db_session,
@@ -120,8 +122,7 @@ def test_can_call_all_blocked_and_wait_reasons(db_session: Session) -> None:
         open_now,
         mode="live",
     )
-    assert res.decision == "blocked"
-    assert res.reason == "Did not agree to be called"
+    assert res.decision == "ok"
 
     # 5. Live mode country not enabled
     lead_us = _make_lead(

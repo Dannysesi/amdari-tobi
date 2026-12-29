@@ -668,3 +668,182 @@ def test_opening_line_and_na_start_validation(client: TestClient) -> None:
     assert r_ok.status_code == 200
     assert r_ok.json()["na_start"] == "17:00"
     _ = CrmLeadObject  # keep import checked
+
+
+def test_recurring_upcoming_sessions_validation_and_formatting(
+    client: TestClient,
+) -> None:
+    from app.services.outcomes import _future_sessions_text, _next_recurring_occurrence
+
+    headers = {"X-Internal-Api-Key": "test-internal-key"}
+    payload = {
+        "upcoming_sessions": [
+            {
+                "title": "Data Tech Career",
+                "recurrence": {
+                    "frequency": "weekly",
+                    "days": ["monday"],
+                    "time": "19:00",
+                    "timezone": "Europe/London",
+                },
+                "label": "Every Monday, 7pm UK time, online, free",
+            },
+            {
+                "title": "Tech Career",
+                "recurrence": {
+                    "frequency": "daily",
+                    "times": ["13:00", "15:00", "18:00"],
+                    "timezone": "Europe/London",
+                },
+                "label": "Every day, 1pm, 3pm and 6pm UK time, online, free",
+            },
+            {
+                "title": "Past One-Off",
+                "start_at": "2026-12-20T18:00:00Z",
+                "label": "Old",
+            },
+            {
+                "title": "Future One-Off",
+                "start_at": "2027-01-05T18:00:00Z",
+                "label": "Tuesday 5 January, 6pm UK time, online, free",
+            },
+        ]
+    }
+    res = client.put("/internal/settings", json=payload, headers=headers)
+    assert res.status_code == 200
+    saved = res.json()["upcoming_sessions"]
+    assert len(saved) == 4
+    assert saved[0]["recurrence"]["days"] == ["monday"]
+    assert saved[1]["recurrence"]["times"] == ["13:00", "15:00", "18:00"]
+
+    # Reject invalid shapes
+    assert (
+        client.put(
+            "/internal/settings",
+            json={"upcoming_sessions": [{"title": "Missing schedule"}]},
+            headers=headers,
+        ).status_code
+        == 422
+    )
+    assert (
+        client.put(
+            "/internal/settings",
+            json={
+                "upcoming_sessions": [
+                    {
+                        "title": "Bad weekly",
+                        "recurrence": {"frequency": "weekly", "time": "19:00"},
+                    }
+                ]
+            },
+            headers=headers,
+        ).status_code
+        == 422
+    )
+    assert (
+        client.put(
+            "/internal/settings",
+            json={
+                "upcoming_sessions": [
+                    {
+                        "title": "Bad timezone",
+                        "recurrence": {
+                            "frequency": "daily",
+                            "time": "13:00",
+                            "timezone": "Not/AZone",
+                        },
+                    }
+                ]
+            },
+            headers=headers,
+        ).status_code
+        == 422
+    )
+
+    now_winter = datetime(2026, 12, 24, 14, 0, tzinfo=UTC)  # Thu 14:00 GMT
+    text = _future_sessions_text(saved, now_winter)
+    assert "Data Tech Career: Every Monday, 7pm UK time, online, free" in text
+    assert "Tech Career: Every day, 1pm, 3pm and 6pm UK time, online, free" in text
+    assert "Future One-Off: Tuesday 5 January, 6pm UK time, online, free" in text
+    assert "Past One-Off" not in text
+
+    # Daily next occurrence picks 15:00 GMT on same day when it's 14:00 GMT
+    next_daily_utc, _ = _next_recurring_occurrence(saved[1]["recurrence"], now_winter)
+    assert next_daily_utc == datetime(2026, 12, 24, 15, 0, tzinfo=UTC)
+
+    # Weekly Monday 19:00 during BST (summer = UTC+1) maps to 18:00 UTC
+    now_summer = datetime(2027, 7, 1, 10, 0, tzinfo=UTC)  # Thu in BST
+    next_weekly_utc, tz = _next_recurring_occurrence(saved[0]["recurrence"], now_summer)
+    assert next_weekly_utc == datetime(2027, 7, 5, 18, 0, tzinfo=UTC)
+    auto_label = _future_sessions_text(
+        [{"title": "No Label", "recurrence": saved[0]["recurrence"]}], now_summer
+    )
+    assert "No Label: Mon 05 Jul at 19:00 BST" == auto_label
+
+
+def test_clean_form_name_and_machine_only_no_answer(db_session: Session) -> None:
+    from app.services.outcomes import apply_call_result, clean_form_name
+    from app.voice.base import VoiceCallSnapshot
+
+    assert clean_form_name("Job Lab form") == "Job Lab"
+    assert clean_form_name("Job Lab FORM ") == "Job Lab"
+    assert clean_form_name("Clarity Session Form") == "Clarity Session"
+    assert clean_form_name("Job Lab") == "Job Lab"
+    assert clean_form_name("Platform") == "Platform"
+    assert clean_form_name("   ") == "enquiry"
+
+    open_now = datetime(2026, 12, 24, 13, 0, tzinfo=UTC)
+    evt = _lead_evt("evt-form-strip", "L-FS-1", "+442079460777")
+    evt.lead.formName = "Data Science form"
+    res = ingest_lead_created(db_session, evt, now=open_now)
+    call = db_session.get(Call, res.call_id)
+    lead = db_session.get(Lead, call.lead_id)
+    assert lead.form_name == "Data Science"
+
+    # Even if an existing DB row still has trailing "form", dynamic vars strip it
+    lead.form_name = "Career Clarity Form"
+    dyn = build_dynamic_variables(lead, call, get_or_create_settings(db_session), open_now)
+    assert dyn["form_name"] == "Career Clarity"
+
+    # agent_hangup + reached_person=False => No answer (e.g. call screener)
+    apply_call_result(
+        db_session,
+        call,
+        VoiceCallSnapshot(
+            provider_call_id="retell_screen_1",
+            status="ended",
+            disconnection_reason="agent_hangup",
+            started_at=open_now,
+            ended_at=open_now + timedelta(seconds=18),
+            duration_seconds=18,
+            analysis={"outcome": "Undecided", "reached_person": False},
+        ),
+        event_name="call_analyzed",
+        external_event_id="retell:call_analyzed:retell_screen_1",
+        now=open_now + timedelta(seconds=20),
+    )
+    assert call.status == "done"
+    assert call.outcome == "No answer"
+
+    # agent_hangup + in_voicemail=True => No answer (even without reached_person)
+    evt2 = _lead_evt("evt-vm-1", "L-VM-1", "+442079460778")
+    res2 = ingest_lead_created(db_session, evt2, now=open_now)
+    call2 = db_session.get(Call, res2.call_id)
+    apply_call_result(
+        db_session,
+        call2,
+        VoiceCallSnapshot(
+            provider_call_id="retell_vm_1",
+            status="ended",
+            disconnection_reason="agent_hangup",
+            started_at=open_now,
+            ended_at=open_now + timedelta(seconds=12),
+            duration_seconds=12,
+            analysis={"outcome": "Interested", "in_voicemail": True},
+        ),
+        event_name="call_analyzed",
+        external_event_id="retell:call_analyzed:retell_vm_1",
+        now=open_now + timedelta(seconds=14),
+    )
+    assert call2.status == "done"
+    assert call2.outcome == "No answer"

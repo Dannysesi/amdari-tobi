@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -36,6 +38,14 @@ logger = logging.getLogger(__name__)
 
 
 _KNOWLEDGE_DIR = Path(__file__).resolve().parents[2] / "knowledge"
+_TRAILING_FORM_RE = re.compile(r"\s+form\s*$", re.IGNORECASE)
+
+
+def clean_form_name(raw: str | None) -> str:
+    """Strip a trailing 'form' (case-insensitive) so prompts don't say 'form form'."""
+    cleaned = (raw or "").strip()
+    cleaned = _TRAILING_FORM_RE.sub("", cleaned).strip()
+    return cleaned or "enquiry"
 
 
 def format_form_time(submitted_at: datetime | None, now_utc: datetime) -> str:
@@ -107,10 +117,84 @@ def load_upcoming_sessions() -> str:
     return _strip_todo_lines("\n".join(body))
 
 
+_WEEKDAY_INDEX = {
+    "monday": 0,
+    "tuesday": 1,
+    "wednesday": 2,
+    "thursday": 3,
+    "friday": 4,
+    "saturday": 5,
+    "sunday": 6,
+}
+
+
+def _next_recurring_occurrence(
+    recurrence: dict[str, Any], now_utc: datetime
+) -> tuple[datetime, ZoneInfo] | None:
+    """Return the earliest upcoming occurrence (in UTC) and its local ZoneInfo."""
+    freq = str(recurrence.get("frequency") or "").strip().lower()
+    if freq not in ("daily", "weekly"):
+        return None
+
+    tz_name = str(recurrence.get("timezone") or "Europe/London").strip()
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        return None
+
+    raw_times: list[str] = []
+    if recurrence.get("time"):
+        raw_times.append(str(recurrence["time"]).strip())
+    if isinstance(recurrence.get("times"), list):
+        raw_times.extend(str(t).strip() for t in recurrence["times"] if t)
+
+    parsed_times: list[tuple[int, int]] = []
+    for raw_t in raw_times:
+        parts = raw_t.split(":")
+        if len(parts) != 2:
+            continue
+        try:
+            hh, mm = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if 0 <= hh <= 23 and 0 <= mm <= 59 and (hh, mm) not in parsed_times:
+            parsed_times.append((hh, mm))
+    if not parsed_times:
+        return None
+    parsed_times.sort()
+
+    allowed_days: set[int] | None = None
+    if freq == "weekly":
+        raw_days = recurrence.get("days")
+        if not isinstance(raw_days, list) or not raw_days:
+            return None
+        allowed_days = {
+            _WEEKDAY_INDEX[str(d).strip().lower()]
+            for d in raw_days
+            if str(d).strip().lower() in _WEEKDAY_INDEX
+        }
+        if not allowed_days:
+            return None
+
+    local_now = now_utc.astimezone(tz)
+    for offset in range(8):
+        target_date = local_now.date() + timedelta(days=offset)
+        if allowed_days is not None and target_date.weekday() not in allowed_days:
+            continue
+        for hh, mm in parsed_times:
+            candidate_local = datetime(
+                target_date.year, target_date.month, target_date.day, hh, mm, tzinfo=tz
+            )
+            candidate_utc = candidate_local.astimezone(UTC)
+            if candidate_utc > now_utc:
+                return candidate_utc, tz
+    return None
+
+
 def _future_sessions_text(
     sessions: list[dict[str, Any]] | None, now_utc: datetime
 ) -> str:
-    """Format upcoming sessions strictly in the future. Past sessions are never sent."""
+    """Format upcoming one-off (future only) and recurring sessions."""
     if not sessions:
         return ""
     now = now_utc.astimezone(UTC) if now_utc.tzinfo else now_utc.replace(tzinfo=UTC)
@@ -118,6 +202,20 @@ def _future_sessions_text(
     for entry in sessions:
         if not isinstance(entry, dict):
             continue
+        title = str(entry.get("title") or "Clarity session").strip()
+        recurrence = entry.get("recurrence")
+        if isinstance(recurrence, dict):
+            found = _next_recurring_occurrence(recurrence, now)
+            if found is None:
+                continue
+            next_utc, tz = found
+            label = str(
+                entry.get("label")
+                or next_utc.astimezone(tz).strftime("%a %d %b at %H:%M %Z")
+            ).strip()
+            items.append(f"{title}: {label}")
+            continue
+
         raw_start = str(entry.get("start_at") or "").strip()
         if not raw_start:
             continue
@@ -129,7 +227,6 @@ def _future_sessions_text(
             dt = dt.replace(tzinfo=UTC)
         if dt <= now:
             continue
-        title = str(entry.get("title") or "Clarity session").strip()
         label = str(entry.get("label") or dt.strftime("%a %d %b at %H:%M UTC")).strip()
         items.append(f"{title}: {label}")
     return "; ".join(items)
@@ -144,7 +241,7 @@ def build_dynamic_variables(
     """Return ONLY strings. Never send email, payment amount, or consent details."""
     first_name = lead.first_name.strip() or "there"
     programme = (lead.programme or "our programme").strip()
-    form_name = (lead.form_name or lead.source or "enquiry").strip()
+    form_name = clean_form_name(lead.form_name or lead.source)
     submitted_at = lead.crm_created_at or lead.created_at
     opening_line = settings_row.opening_line.replace("{name}", first_name)
     local_time_now = format_local_time(now_utc, list(lead.timezones or []))
@@ -549,6 +646,11 @@ def apply_call_result(
         return True
 
     # 4. Deterministic non-answer / wrong-number disconnection reasons
+    # Also treat voicemail / call screener / machine-only calls as "No answer"
+    # even when the agent itself hung up.
+    machine_only = (
+        analysis.get("in_voicemail") is True or analysis.get("reached_person") is False
+    )
     outcome: str | None = None
     is_problem = False
     if reason in NO_ANSWER_REASONS:
@@ -557,6 +659,10 @@ def apply_call_result(
             call.analysis_received_at = current_time
     elif reason in WRONG_NUMBER_REASONS:
         outcome = "Wrong number"
+        if call.analysis_received_at is None:
+            call.analysis_received_at = current_time
+    elif machine_only:
+        outcome = "No answer"
         if call.analysis_received_at is None:
             call.analysis_received_at = current_time
     else:

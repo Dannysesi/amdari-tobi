@@ -30,6 +30,7 @@ from app.services.intake import ingest_lead_created, ingest_payment_confirmed
 from app.services.outcomes import (
     build_dynamic_variables,
     cancel_queued_for_lead,
+    clean_form_name,
     next_step_for_call,
 )
 from app.voice.retell import RetellVoiceProvider
@@ -485,6 +486,8 @@ def update_settings_endpoint(
     ):
         val = getattr(payload, field_name)
         if val is not None:
+            if field_name == "upcoming_sessions":
+                val = [item.model_dump(exclude_none=True) for item in val]
             setattr(row, field_name, val)
 
     db.add(
@@ -680,7 +683,7 @@ async def browser_test(
 
     first_name = str(body.get("first_name") or user_email.split("@")[0].title()).strip()
     programme = str(body.get("programme") or "Data Analytics").strip()
-    form_name = str(body.get("form_name") or "Clarity Session").strip()
+    form_name = clean_form_name(str(body.get("form_name") or "Clarity Session"))
     now = datetime.now(UTC)
 
     ext_id = f"browser-test:{user_email}"

@@ -28,10 +28,18 @@ AGENTS_DIR = API_DIR / "agents"
 KNOWLEDGE_DIR = API_DIR / "knowledge"
 
 ADMISSIONS_BEGIN_MESSAGE = "Hi, is that {{first_name}}?"
+ADMISSIONS_CALL_SCREENING: dict[str, str] = {
+    "agent_identity": "Tobi, Amdari's AI assistant",
+    "call_purpose": "calling for {{first_name}} about the form they just filled in",
+}
 ONBOARDING_BEGIN_MESSAGE = (
     "Hi, this is Amdari's AI assistant and this call is recorded. "
     "Am I speaking with {{first_name}}?"
 )
+ONBOARDING_CALL_SCREENING: dict[str, str] = {
+    "agent_identity": "Amdari's AI assistant",
+    "call_purpose": "calling for {{first_name}} about their programme",
+}
 INBOUND_BEGIN_MESSAGE = "Hello, this is Amdari's AI assistant. I'll put you through to the team."
 
 DEFAULT_VOICE_ID = "11labs-Amy"
@@ -134,6 +142,7 @@ def _upsert_agent(
     voice_id: str,
     analysis_fields: list[dict[str, Any]],
     general_tools: list[dict[str, Any]],
+    call_screening_option: dict[str, str] | None = None,
 ) -> str:
     prompt_text = prompt_path.read_text(encoding="utf-8")
     existing_agent = None
@@ -169,6 +178,8 @@ def _upsert_agent(
         "end_call_after_silence_ms": END_CALL_AFTER_SILENCE_MS,
         "voicemail_option": {"action": {"type": "hangup"}},
     }
+    if call_screening_option is not None:
+        agent_kwargs["call_screening_option"] = call_screening_option
     if analysis_fields:
         agent_kwargs["post_call_analysis_data"] = _to_post_call_analysis(analysis_fields)
 
@@ -218,6 +229,7 @@ def main() -> int:
         voice_id=args.voice_id,
         analysis_fields=analysis.get("admissions", []),
         general_tools=_default_tools(),
+        call_screening_option=ADMISSIONS_CALL_SCREENING,
     )
 
     onboarding_id = _upsert_agent(
@@ -230,6 +242,7 @@ def main() -> int:
         voice_id=args.voice_id,
         analysis_fields=analysis.get("onboarding", []),
         general_tools=_default_tools(),
+        call_screening_option=ONBOARDING_CALL_SCREENING,
     )
 
     inbound_id = _upsert_agent(

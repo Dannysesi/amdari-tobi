@@ -113,6 +113,8 @@ async def retell_webhook(request: Request, db: Session = Depends(get_db)) -> dic
         analysis = dict(custom) if isinstance(custom, dict) else {}
         if analysis_raw.get("call_summary") and "summary" not in analysis:
             analysis["summary"] = analysis_raw["call_summary"]
+        if analysis_raw.get("in_voicemail") is not None:
+            analysis["in_voicemail"] = bool(analysis_raw["in_voicemail"])
 
         call_cost = call_obj.get("call_cost") or {}
         combined_cost = call_cost.get("combined_cost")

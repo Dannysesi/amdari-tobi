@@ -17,7 +17,11 @@ from app.schemas import (
 )
 from app.security import mask_phone
 from app.services.eligibility import can_call, get_or_create_settings
-from app.services.outcomes import cancel_queued_for_lead, suppress_and_cancel_queued
+from app.services.outcomes import (
+    cancel_queued_for_lead,
+    clean_form_name,
+    suppress_and_cancel_queued,
+)
 from app.services.scheduling import parse_phone
 
 DUPLICATE_RESULT = "Received again. Ignored, already handled"
@@ -51,7 +55,7 @@ def _upsert_lead(db: Session, payload: CrmLeadObject) -> Lead:
     lead.timezones = parsed.timezones
     lead.programme = payload.path.strip() if payload.path else None
     lead.source = payload.src.strip() if payload.src else None
-    lead.form_name = (payload.formName or payload.src or "enquiry").strip()
+    lead.form_name = clean_form_name(payload.formName or payload.src)
     lead.crm_created_at = _to_utc(payload.submittedAt or payload.eligibleAt)
     lead.eligible_at = _to_utc(payload.eligibleAt or payload.submittedAt)
     lead.held = bool(payload.held)

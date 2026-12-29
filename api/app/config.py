@@ -94,7 +94,6 @@ class Settings(BaseSettings):
                 ("retell_from_number", "RETELL_FROM_NUMBER"),
                 ("retell_admissions_agent_id", "RETELL_ADMISSIONS_AGENT_ID"),
                 ("retell_onboarding_agent_id", "RETELL_ONBOARDING_AGENT_ID"),
-                ("cloudtalk_forward_number", "CLOUDTALK_FORWARD_NUMBER"),
                 ("public_api_url", "PUBLIC_API_URL"),
             ]:
                 if not getattr(self, attr).strip():
