@@ -963,3 +963,14 @@ def test_load_programme_info_matches_aliases_and_disambiguates() -> None:
     assert load_programme_info("Analytics Engineering") != ""
     assert load_programme_info("Project Management") != ""
     assert load_programme_info("Business Analysis") != ""
+
+
+def test_normalize_database_url_for_railway(monkeypatch) -> None:
+    from app.config import Settings
+
+    s1 = Settings(DATABASE_URL="postgres://u:p@host:5432/railway")
+    s2 = Settings(DATABASE_URL="postgresql://u:p@host:5432/railway")
+    s3 = Settings(DATABASE_URL="postgresql+psycopg://u:p@host:5432/railway")
+    assert s1.database_url == "postgresql+psycopg://u:p@host:5432/railway"
+    assert s2.database_url == "postgresql+psycopg://u:p@host:5432/railway"
+    assert s3.database_url == "postgresql+psycopg://u:p@host:5432/railway"

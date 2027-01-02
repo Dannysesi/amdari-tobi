@@ -7,14 +7,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY pyproject.toml ./
-RUN pip install --upgrade pip && pip install .
-
 COPY app ./app
 COPY migrations ./migrations
 COPY alembic.ini ./
 COPY agents ./agents
 COPY knowledge ./knowledge
 COPY scripts ./scripts
+
+RUN pip install --upgrade pip && pip install .
 
 EXPOSE 8000
 

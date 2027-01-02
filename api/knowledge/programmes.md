@@ -179,6 +179,15 @@ Potential professional pathways: Construction Project Coordinator, Junior Constr
 
 Outcome: Practical understanding of construction project coordination, planning, monitoring and delivery processes.
 
+## Payment and Enrolment Enquiries
+
+For programme options, fees, and payment, direct prospects to: https://www.amdari.io/internship
+
+- Prospects can view all available programme options on the website and select the programme they are interested in.
+- Each programme displays the available **Full Payment** or **Smart Payment** option.
+- For further assistance, direct them to email `info@amdari.io`. Someone from Amdari will reach out within **20 minutes**.
+- Never invent specific prices, discounts, scholarships, or unapproved payment arrangements.
+
 ## Common Programme Information
 
 - Duration: All nine consulting work experience programmes run for 16 weeks.

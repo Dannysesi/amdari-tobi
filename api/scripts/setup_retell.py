@@ -44,8 +44,8 @@ ONBOARDING_CALL_SCREENING: dict[str, str] = {
 INBOUND_BEGIN_MESSAGE = "Hello, this is Amdari's AI assistant. I'll put you through to the team."
 ADMISSIONS_KB_NAME = "Amdari Programmes KB"
 
-DEFAULT_VOICE_ID = "11labs-Amy"
-DEFAULT_LLM_MODEL = "gpt-4.1-mini"
+DEFAULT_VOICE_ID = "cartesia-Nico"
+DEFAULT_LLM_MODEL = "gpt-5-mini"
 MAX_CALL_DURATION_MS = 6 * 60 * 1000
 END_CALL_AFTER_SILENCE_MS = 20 * 1000
 

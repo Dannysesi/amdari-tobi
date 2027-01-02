@@ -40,6 +40,18 @@ class Settings(BaseSettings):
     retention_days: int = Field(default=50, alias="RETENTION_DAYS", ge=1)
     worker_poll_seconds: float = Field(default=3.0, alias="WORKER_POLL_SECONDS", gt=0)
 
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _normalize_database_url(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        url = value.strip()
+        if url.startswith("postgres://"):
+            return "postgresql+psycopg://" + url[len("postgres://") :]
+        if url.startswith("postgresql://"):
+            return "postgresql+psycopg://" + url[len("postgresql://") :]
+        return url
+
     @field_validator("call_mode", mode="before")
     @classmethod
     def _normalize_mode(cls, value: object) -> object:
